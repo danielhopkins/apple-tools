@@ -255,6 +255,34 @@ final class Vault: ObservableObject {
 // MARK: - moving an existing index in
 
 extension Vault {
+    /// Create an empty plaintext index when there is no index at all, so that
+    /// `migrateIfNeeded` moves it straight into the vault.
+    ///
+    /// 🛑 A NEW MAC HAS NO INDEX, AND NOTHING ELSE MAKES ONE. The indexer runs
+    /// only `index.py ingest`, which refuses a missing database, and
+    /// `migrateIfNeeded` adopts only a plaintext index that already exists. On
+    /// a first install every source failed every cycle with "no index at ….
+    /// Run: ./index.py init", an instruction for a source checkout.
+    ///
+    /// ⚠️ NOT WHEN THE IMAGE EXISTS. The index then lives in the vault, locked
+    /// or not, and a plaintext one beside it would hide it.
+    nonisolated static func createIndexIfNeeded(log: @escaping (String) -> Void) throws {
+        let manager = FileManager.default
+        guard !manager.fileExists(atPath: image.path),
+              !manager.fileExists(atPath: Paths.plainDatabase.path) else { return }
+        // No index.py is the indexer's error to report, not the vault's.
+        guard let script = Paths.indexScript else { return }
+        log("creating the index…")
+        let result = Child.run(Paths.python,
+                               [script.path, "--db", Paths.plainDatabase.path, "init"],
+                               timeout: 60)
+        guard result.ok else {
+            let detail = result.err.split(separator: "\n").last.map(String.init)
+                ?? "exit \(result.status)"
+            throw Failure("cannot create the index: \(detail)")
+        }
+    }
+
     /// Move a plaintext index into the vault, or report exactly why not.
     ///
     /// 🛑 THE ORIGINAL IS DELETED ONLY AFTER THE COPY IS VERIFIED. The file is

@@ -104,6 +104,9 @@ final class AppModel: ObservableObject {
                    !(try Vault.mountedNow()) {
                     try Vault.mount()
                 }
+                try Vault.createIndexIfNeeded { line in
+                    Task { @MainActor in self.vaultProgress = line }
+                }
                 _ = try Vault.migrateIfNeeded { line in
                     Task { @MainActor in self.vaultProgress = line }
                 }
