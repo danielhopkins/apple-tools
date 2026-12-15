@@ -608,6 +608,19 @@ itself, with no socket and no dependency on the app running. The proxy is a
 fallback: `bin/apple` probes `~/Library/Mail` and only asks the app when that
 read fails.
 
+A proxied command behaves like a direct one, with these limits:
+
+- **It runs in the caller's folder and reads the caller's stdin.** The client
+  passes stdin as a file descriptor and reads none of it, so size and encoding
+  do not matter and unread input stays with the caller.
+- **A terminal on stdin arrives as `/dev/null`.** Output comes back only when
+  the tool ends, so a question to the user would never be seen.
+- **If AppleTools cannot use the folder, it runs nothing** and says so. It never
+  runs the command in another folder.
+- **Ctrl-C stops the tool**, because the daemon sees its caller leave.
+- **A client newer than the open app is refused**, and nothing runs. Quit
+  AppleTools and open it again after an update.
+
 ### 🛑 What the code-signature check does and does not buy
 
 The daemon reads the peer's **audit token** — never the pid, which is racy — and

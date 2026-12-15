@@ -56,6 +56,7 @@ enum Serve {
         while true {
             let client = accept(listener, nil, nil)
             if client < 0 { continue }
+            SocketIO.noSigpipe(client)
             Thread.detachNewThread {
                 handle(client, dispatcher: dispatcher, logPath: logPath)
                 close(client)
@@ -75,19 +76,39 @@ enum Serve {
             return
         }
 
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 65536)
-        while true {
-            let got = read(client, &buffer, buffer.count)
-            if got <= 0 { break }
-            data.append(contentsOf: buffer[0..<got])
-            if data.last == 0x0A { break }
+        let (data, descriptor) = SocketIO.receiveLine(client)
+        // Owns the caller's stdin, and closes it on every way out of here.
+        let callerInput = descriptor.map {
+            FileHandle(fileDescriptor: $0, closeOnDealloc: true)
         }
+        guard let data else { return }
         guard let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              request["op"] as? String == "run",
+              let op = request["op"] as? String, op == "run" || op == "run-here",
               let arguments = request["args"] as? [String], !arguments.isEmpty else {
-            reply(client, ["ok": false, "error": "expected {op:\"run\", args:[…]}"])
+            reply(client, ["ok": false, "error": "expected {op:\"run-here\", args:[…]}"])
             return
+        }
+
+        // "run-here" carries the caller's stdin and folder. "run" is a client
+        // from before that: it sent neither, so it gets what it always got,
+        // empty input and this daemon's folder.
+        var input = FileHandle.nullDevice
+        var folder: URL?
+        if op == "run-here" {
+            guard let callerInput, let cwd = request["cwd"] as? String else {
+                reply(client, ["ok": false, "error": "the request has no stdin or no folder"])
+                return
+            }
+            // 🛑 REFUSE, never run it somewhere else. A relative path would then
+            // name another file. `access` follows the same rule as `chdir`.
+            var isFolder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isFolder),
+                  isFolder.boolValue, access(cwd, X_OK) == 0 else {
+                reply(client, ["ok": false, "error": "AppleTools cannot use the folder \(cwd)"])
+                return
+            }
+            input = callerInput
+            folder = URL(fileURLWithPath: cwd, isDirectory: true)
         }
 
         note(logPath, "pid \(peer.pid): apple " + arguments.joined(separator: " "))
@@ -101,7 +122,8 @@ enum Serve {
         let out = Pipe(), err = Pipe()
         task.standardOutput = out
         task.standardError = err
-        task.standardInput = FileHandle.nullDevice
+        task.standardInput = input
+        if let folder { task.currentDirectoryURL = folder }
 
         // ⚠️ Both pipes on their own threads. Draining one and then the other
         // deadlocks as soon as a child fills a pipe buffer on the second, and
@@ -120,19 +142,49 @@ enum Serve {
             reply(client, ["ok": false, "error": "cannot run \(dispatcher): \(error)"])
             return
         }
+        // The caller sends nothing after its request, so end-of-file here means
+        // it is gone: Ctrl-C, a timeout, a closed window.
+        //
+        // 🛑 THEN STOP THE TOOL, as Ctrl-C does without the proxy. In
+        // `make-body | apple notes create …` the same Ctrl-C ends the pipe
+        // early, and a tool left running would save half a note.
+        //
+        // `Process` gives each child its own process group (measured on macOS
+        // 27), so this reaches what the tool started and not this daemon.
+        let toolGroup = task.processIdentifier
+        let hangup = DispatchSource.makeReadSource(fileDescriptor: client,
+                                                   queue: .global())
+        let watching = DispatchGroup()
+        watching.enter()
+        hangup.setEventHandler {
+            hangup.cancel()
+            var byte: UInt8 = 0
+            guard recv(client, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0 else { return }
+            if kill(-toolGroup, SIGINT) != 0 { kill(toolGroup, SIGINT) }
+        }
+        hangup.setCancelHandler { watching.leave() }
+        hangup.resume()
+
         task.waitUntilExit()
         group.wait()
+        // ⚠️ Wait for the cancel to finish. The descriptor closes after this
+        // returns, and a live source would then watch somebody else's.
+        hangup.cancel()
+        watching.wait()
 
-        reply(client, ["ok": true,
-                       "status": Int(task.terminationStatus),
-                       "stdout": String(data: outData, encoding: .utf8) ?? "",
-                       "stderr": String(data: errData, encoding: .utf8) ?? ""])
+        let sent = reply(client, ["ok": true,
+                                  "status": Int(task.terminationStatus),
+                                  "stdout": String(data: outData, encoding: .utf8) ?? "",
+                                  "stderr": String(data: errData, encoding: .utf8) ?? ""])
+        if !sent { note(logPath, "pid \(peer.pid) left before its result") }
     }
 
-    private static func reply(_ client: Int32, _ body: [String: Any]) {
-        guard var encoded = try? JSONSerialization.data(withJSONObject: body) else { return }
+    /// False when the caller is gone.
+    @discardableResult
+    private static func reply(_ client: Int32, _ body: [String: Any]) -> Bool {
+        guard var encoded = try? JSONSerialization.data(withJSONObject: body) else { return false }
         encoded.append(0x0A)
-        _ = encoded.withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+        return SocketIO.send(client, encoded)
     }
 
     /// ⚠️ O_APPEND, never "open, seek, write". Two threads that both find the

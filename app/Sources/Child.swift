@@ -49,6 +49,11 @@ enum Child {
         var env = ProcessInfo.processInfo.environment
         env["APPLE_TOOLS_OWN_TCC_IDENTITY"] = "1"
         env["APPLE_TOOLS_TCC_HOST"] = "app"
+        // 🛑 A CHILD OF THE APP NEVER ASKS THE APP. Without Full Disk Access on
+        // the app, `bin/apple` finds the stores unreadable and calls the proxy,
+        // and the proxy runs `bin/apple` again, without end. `ToolProxy` starts
+        // the daemon with this environment too, so this one line covers both.
+        env["APPLE_TOOLS_PROXY"] = "never"
         // ⚠️ The notes directory goes on PATH too. `apple-notes` and its Python
         // modules live under Resources rather than Helpers, and the `apple`
         // dispatcher finds a tool that is not beside it by looking at PATH.
