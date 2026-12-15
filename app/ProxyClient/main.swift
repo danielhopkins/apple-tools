@@ -8,9 +8,12 @@
 // ⚠️ It is still not a boundary. Anything running as this user can execute this
 // binary and read its output. See `PeerIdentity.swift`.
 //
-// Exit 250 means "the app did not answer", which `bin/apple` reads as "run the
-// tool directly". Every other code is the real tool's own, and passes through
-// unchanged, because callers branch on 1 vs 2 vs 64 vs 75.
+// Exit 250 means "the app did not run the command", which `bin/apple` reads as
+// "run the tool directly". 🛑 So never exit 250 once the request is sent and the
+// reply is lost: the tool may have run, and a second `reminders add` makes a
+// second reminder. That case exits 74 (EX_IOERR) with a message. Every other
+// code is the real tool's own, and passes through unchanged, because callers
+// branch on 1 vs 2 vs 64 vs 75.
 
 import Foundation
 
@@ -71,8 +74,16 @@ while true {
 }
 close(handle)
 
-guard let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      reply["ok"] as? Bool == true else { giveUp() }
+guard let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    FileHandle.standardError.write(Data("""
+        error: AppleTools did not send the result. The command may have \
+        run; check before you run it again.
+
+        """.utf8))
+    exit(74)
+}
+// `ok: false` is a refusal, or a tool that did not start. Nothing ran.
+guard reply["ok"] as? Bool == true else { giveUp() }
 
 FileHandle.standardOutput.write((reply["stdout"] as? String ?? "").data(using: .utf8)!)
 FileHandle.standardError.write((reply["stderr"] as? String ?? "").data(using: .utf8)!)
