@@ -129,8 +129,6 @@ public final class MapsDatabase {
   /// True when the write-ahead log had to be bypassed, so the most recent
   /// visits may be missing.
   public private(set) var isStale = false
-  /// The Collection.places join, resolved from this store's entity ids.
-  public let guideJoin: MapsGuideJoin
 
   public static func defaultPath(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL
   {
@@ -200,134 +198,75 @@ public final class MapsDatabase {
         "Cannot open the Maps store: \(message). This usually means the terminal "
           + "lacks Full Disk Access.")
     }
+    db = opened
     sqlite3_busy_timeout(opened, 1000)
     sqlite3_exec(opened, "PRAGMA query_only = 1", nil, nil, nil)
 
-    // Probe and resolve through static helpers on `opened`, not instance
-    // methods. Swift 6 will not let init call `self.hasTable` / `self.query`
-    // until every stored property is set, and `guideJoin` is the one we are
-    // still computing.
-    let join: MapsGuideJoin
-    do {
-      // 🛑 Opening a SQLite file validates nothing. `sqlite3_open_v2` never
-      // reads the header, and sqlite treats a 0- or 1-byte file as a valid
-      // empty database — so a truncated store would look like "opened, no
-      // visits" and report an empty history as an answer. Probe for the
-      // expected schema instead, exactly as PhoneLibrary does.
-      guard try Self.hasTable(opened, "ZVISIT"),
-        try Self.hasTable(opened, "ZVISITEDLOCATION"),
-        try Self.hasTable(opened, "ZCOLLECTION")
-      else {
-        throw MapsStoreError.schema(
-          "\(path.path) is not a Maps store: it has no ZVISIT/ZVISITEDLOCATION/ZCOLLECTION tables.")
-      }
-
-      // The guide-to-place join is the one name that is not stable. Entity
-      // tables are `Z` + the entity name (`ZCOLLECTION`); the many-to-many
-      // join is `Z_<Collection.Z_ENT>PLACES`, and that number moved between
-      // macOS 26 and 27. Resolve it here so a 26 store is not reported as
-      // unreadable.
-      join = try Self.resolveGuideJoin(opened, path: path)
-    } catch {
-      sqlite3_close_v2(opened)
-      throw error
+    // 🛑 Opening a SQLite file validates nothing. `sqlite3_open_v2` never reads
+    // the header, and sqlite treats a 0- or 1-byte file as a valid empty
+    // database — so a truncated store would look like "opened, no visits" and
+    // report an empty history as an answer. Probe for the expected schema
+    // instead, exactly as PhoneLibrary does.
+    //
+    // The guide join is deliberately not probed here. Only guides need it, and
+    // a store whose join has moved can still answer for visits and places.
+    guard try hasTable("ZVISIT"), try hasTable("ZVISITEDLOCATION"), try hasTable("ZCOLLECTION")
+    else {
+      throw MapsStoreError.schema(
+        "\(path.path) is not a Maps store: it has no ZVISIT/ZVISITEDLOCATION/ZCOLLECTION tables.")
     }
-    db = opened
-    guideJoin = join
   }
 
   deinit {
     if let db { sqlite3_close_v2(db) }
   }
 
-  private static func hasTable(_ db: OpaquePointer, _ name: String) throws -> Bool {
-    let rows = try Self.query(
-      db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name = ?", [.text(name)])
+  private func hasTable(_ name: String) throws -> Bool {
+    let rows = try query(
+      "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name = ?", [.text(name)])
     return (rows.first?["n"] as? Int64 ?? 0) > 0
   }
 
-  /// Collection.places, from `Z_PRIMARYKEY` when present, otherwise from the
-  /// table names Core Data actually created. Either source is enough; both
-  /// are checked so a fixture with only the join table still opens, and a
-  /// real store whose entity ids have shifted still finds the right pair.
-  private static func resolveGuideJoin(_ db: OpaquePointer, path: URL) throws -> MapsGuideJoin {
-    if let join = try resolveGuideJoinFromPrimaryKey(db) { return join }
-    if let join = try resolveGuideJoinFromMaster(db, path: path) { return join }
-    throw MapsStoreError.schema(
-      "\(path.path) is a Maps store but the Collection-to-place join table was not found. "
-        + "Core Data names it Z_<Collection entity id>PLACES from Z_PRIMARYKEY "
-        + "(Z_6PLACES on macOS 26, Z_7PLACES on macOS 27), and this reader resolves it at runtime.")
-  }
-
-  private static func resolveGuideJoinFromPrimaryKey(_ db: OpaquePointer) throws -> MapsGuideJoin? {
-    guard try hasTable(db, "Z_PRIMARYKEY") else { return nil }
-    guard let collection = try entityID(db, named: "Collection"),
-      let item = try entityID(db, named: "CollectionItem")
-    else { return nil }
-    let join = MapsGuideJoin.derived(collectionEntity: collection, itemEntity: item)
-    return try matches(db, join) ? join : nil
-  }
-
-  private static func resolveGuideJoinFromMaster(_ db: OpaquePointer, path: URL) throws
-    -> MapsGuideJoin?
-  {
-    let rows = try Self.query(
-      db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Z_%PLACES'")
-    var found: [MapsGuideJoin] = []
-    for row in rows {
-      guard let name = MapsColumn.string(row["name"]), isJoinTableName(name) else { continue }
-      guard let join = try inspectJoinTable(db, name) else { continue }
-      found.append(join)
-    }
-    if found.count == 1 { return found[0] }
-    if found.count > 1 {
-      let names = found.map(\.table).sorted().joined(separator: ", ")
+  /// The Collection.places join, resolved from this store's entity ids.
+  ///
+  /// Entity tables are `Z` + the entity name (`ZCOLLECTION`), but the
+  /// many-to-many join is `Z_<Collection.Z_ENT>PLACES`, and that number moved
+  /// between macOS 26 and 27.
+  ///
+  /// 🛑 **`Z_PRIMARYKEY` is the only source, and a mismatch is an error.**
+  /// Searching `sqlite_master` for a table that merely looks like the join can
+  /// find some other entity's, and that puts places in the wrong guides with no
+  /// error at all.
+  public func guideJoin() throws -> MapsGuideJoin {
+    guard try hasTable("Z_PRIMARYKEY"),
+      let collection = try entityID(named: "Collection"),
+      let item = try entityID(named: "CollectionItem")
+    else {
       throw MapsStoreError.schema(
-        "\(path.path) has more than one Collection-to-place join table (\(names)).")
+        "Cannot read guides from \(databasePath.path): its Z_PRIMARYKEY does not list the "
+          + "Collection and CollectionItem entities.")
     }
-    return nil
+    let join = MapsGuideJoin.derived(collectionEntity: collection, itemEntity: item)
+    let columns = try columns(of: join.table)
+    guard columns.contains(join.collectionsColumn), columns.contains(join.placesColumn) else {
+      throw MapsStoreError.schema(
+        "Cannot read guides from \(databasePath.path): its Z_PRIMARYKEY names the guide-to-place "
+          + "join \(join.table) (\(join.collectionsColumn), \(join.placesColumn)), and the store "
+          + "has no such table.")
+    }
+    return join
   }
 
-  private static func inspectJoinTable(_ db: OpaquePointer, _ table: String) throws -> MapsGuideJoin?
-  {
-    let cols = try columns(db, of: table)
-    let collections = cols.filter(isCollectionsColumn)
-    let places = cols.filter(isPlacesColumn)
-    guard collections.count == 1, places.count == 1 else { return nil }
-    return MapsGuideJoin(
-      table: table, collectionsColumn: collections[0], placesColumn: places[0])
-  }
-
-  private static func matches(_ db: OpaquePointer, _ join: MapsGuideJoin) throws -> Bool {
-    guard try hasTable(db, join.table) else { return false }
-    let cols = try columns(db, of: join.table)
-    return cols.contains(join.collectionsColumn) && cols.contains(join.placesColumn)
-  }
-
-  private static func entityID(_ db: OpaquePointer, named name: String) throws -> Int? {
-    let rows = try Self.query(
-      db, "SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME = ?", [.text(name)])
+  private func entityID(named name: String) throws -> Int? {
+    let rows = try query("SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME = ?", [.text(name)])
     return MapsColumn.int(rows.first?["Z_ENT"])
   }
 
-  private static func columns(_ db: OpaquePointer, of table: String) throws -> [String] {
-    let name = try sqlIdentifier(table)
-    return try Self.query(db, "PRAGMA table_info(\(name))").compactMap {
+  /// Empty when there is no such table.
+  private func columns(of table: String) throws -> [String] {
+    try query("PRAGMA table_info(\(Self.sqlIdentifier(table)))").compactMap {
       MapsColumn.string($0["name"])
     }
-  }
-
-  /// `Z_6PLACES`, `Z_7PLACES`, `Z_12PLACES` — not `ZCOLLECTION` or `ZPLACES`.
-  static func isJoinTableName(_ name: String) -> Bool {
-    name.range(of: "^Z_[0-9]+PLACES$", options: .regularExpression) != nil
-  }
-
-  static func isCollectionsColumn(_ name: String) -> Bool {
-    name.range(of: "^Z_[0-9]+COLLECTIONS$", options: .regularExpression) != nil
-  }
-
-  static func isPlacesColumn(_ name: String) -> Bool {
-    name.range(of: "^Z_[0-9]+PLACES$", options: .regularExpression) != nil
   }
 
   /// Identifiers interpolated into SQL. Entity-derived names are digits and
@@ -346,15 +285,6 @@ public final class MapsDatabase {
   }
 
   public func query(_ sql: String, _ binds: [Bind] = []) throws -> [[String: Any]] {
-    guard let db else { throw MapsStoreError.query("Maps store is not open") }
-    return try Self.query(db, sql, binds)
-  }
-
-  /// Static so `init` can probe the schema and resolve the join before `self`
-  /// is fully formed. The instance `query` is the one callers use afterwards.
-  private static func query(_ db: OpaquePointer, _ sql: String, _ binds: [Bind] = []) throws
-    -> [[String: Any]]
-  {
     var statement: OpaquePointer?
     guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
       throw MapsStoreError.query(String(cString: sqlite3_errmsg(db)))

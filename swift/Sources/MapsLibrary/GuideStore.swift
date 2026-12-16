@@ -198,7 +198,7 @@ public final class GuideStore {
   }
 
   private func quotedJoin() throws -> MapsGuideJoin {
-    let join = database.guideJoin
+    let join = try database.guideJoin()
     return MapsGuideJoin(
       table: try MapsDatabase.sqlIdentifier(join.table),
       collectionsColumn: try MapsDatabase.sqlIdentifier(join.collectionsColumn),
