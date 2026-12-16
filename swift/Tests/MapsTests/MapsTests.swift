@@ -14,7 +14,7 @@ import XCTest
 /// NULL `ZHIDDEN`, locations with no visit, guide items in no guide.
 ///
 /// The Collection.places join is named from Core Data entity ids, which moved
-/// between releases: `.macos26` builds the 26.6.2 join and `Z_PRIMARYKEY` rows.
+/// between releases. Each `OS` builds its own join and `Z_PRIMARYKEY` rows.
 final class MapsFixture {
   enum OS { case macos26, macos27 }
 
@@ -91,9 +91,13 @@ final class MapsFixture {
       ZDROPPEDPINCOORDINATE BLOB, ZTRANSITLINESTORAGE BLOB);
     """
 
+  /// On macOS 27, Collection is entity 7 and CollectionItem is 8.
   static let macos27Join = """
     CREATE TABLE Z_7PLACES (
       Z_7COLLECTIONS INTEGER, Z_8PLACES INTEGER, PRIMARY KEY (Z_7COLLECTIONS, Z_8PLACES));
+    CREATE TABLE Z_PRIMARYKEY (
+      Z_ENT INTEGER PRIMARY KEY, Z_NAME VARCHAR, Z_SUPER INTEGER, Z_MAX INTEGER);
+    INSERT INTO Z_PRIMARYKEY (Z_ENT, Z_NAME) VALUES (7, 'Collection'), (8, 'CollectionItem');
     """
 
   /// On macOS 26.6.2, Collection is entity 6 and CollectionItem is 7.
@@ -208,19 +212,89 @@ final class MapsDatabaseTests: XCTestCase {
   /// 🛑 Hard-coding `Z_7PLACES` made `apple maps status` fail on macOS 26 with
   /// `no such table` and blame Full Disk Access. Both shapes must resolve.
   func testTheGuideJoinIsResolvedOnEitherOS() throws {
-    XCTAssertEqual(
-      try MapsFixture(os: .macos26).database().guideJoin,
-      MapsGuideJoin.derived(collectionEntity: 6, itemEntity: 7))
-    XCTAssertEqual(
-      try MapsFixture(os: .macos27).database().guideJoin,
-      MapsGuideJoin.derived(collectionEntity: 7, itemEntity: 8))
+    // Held in locals: a fixture deletes its file in deinit, and the join is read
+    // after the store opens.
+    let older = try MapsFixture(os: .macos26)
+    let newer = try MapsFixture(os: .macos27)
+    try withExtendedLifetime((older, newer)) {
+      XCTAssertEqual(
+        try older.database().guideJoin(),
+        MapsGuideJoin.derived(collectionEntity: 6, itemEntity: 7))
+      XCTAssertEqual(
+        try newer.database().guideJoin(),
+        MapsGuideJoin.derived(collectionEntity: 7, itemEntity: 8))
+    }
+  }
+
+  private func assertGuidesAreASchemaError(
+    _ fixture: MapsFixture, file: StaticString = #filePath, line: UInt = #line
+  ) {
+    XCTAssertThrowsError(try fixture.guides().guides(), file: file, line: line) { error in
+      XCTAssertEqual(
+        (error as? MapsStoreError)?.accessFailure, .schema, "\(error)", file: file, line: line)
+      guard case .schema? = error as? MapsStoreError else {
+        return XCTFail("expected a schema error, got \(error)", file: file, line: line)
+      }
+    }
   }
 
   func testAStoreWithNoGuideJoinIsASchemaError() throws {
     let fixture = try MapsFixture()
     try fixture.run("DROP TABLE Z_7PLACES;")
-    XCTAssertThrowsError(try fixture.database()) { error in
-      XCTAssertEqual((error as? MapsStoreError)?.accessFailure, .schema, "\(error)")
+    assertGuidesAreASchemaError(fixture)
+  }
+
+  func testAStoreWithNoPrimaryKeyTableIsASchemaError() throws {
+    let fixture = try MapsFixture()
+    try fixture.run("DROP TABLE Z_PRIMARYKEY;")
+    assertGuidesAreASchemaError(fixture)
+  }
+
+  /// 🛑 Another entity's join can have exactly the shape of ours. Reading it
+  /// puts places in the wrong guides and reports success.
+  func testAJoinThatPrimaryKeyDoesNotNameIsNeverUsed() throws {
+    let fixture = try MapsFixture()
+    try fixture.run(
+      """
+      DROP TABLE Z_7PLACES;
+      CREATE TABLE Z_13PLACES (
+        Z_13COLLECTIONS INTEGER, Z_9PLACES INTEGER, PRIMARY KEY (Z_13COLLECTIONS, Z_9PLACES));
+      INSERT INTO ZCOLLECTION (Z_PK, ZTITLE) VALUES (1, 'Trip');
+      INSERT INTO ZCOLLECTIONITEM (Z_PK, ZMAPITEMNAME) VALUES (1, 'Not in this guide');
+      INSERT INTO Z_13PLACES VALUES (1, 1);
+      """)
+    assertGuidesAreASchemaError(fixture)
+  }
+
+  /// Only guides need the join. Refusing the whole store for it took visits and
+  /// places down with it.
+  func testVisitsPlacesAndGeocodingSurviveAMissingGuideJoin() throws {
+    let fixture = try MapsFixture()
+    try fixture.run(
+      """
+      DROP TABLE Z_7PLACES;
+      INSERT INTO ZVISITEDLOCATION (Z_PK, ZMAPITEMNAME, ZLATITUDE, ZLONGITUDE)
+        VALUES (1, 'Corner Shop', 40.0, -105.0);
+      INSERT INTO ZVISIT (Z_PK, ZLOCATION, ZSTARTDATE) VALUES (1, 1, \(MapsFixture.daysAgo(1)));
+      """)
+    XCTAssertEqual(try fixture.visits().visits().map(\.place.name), ["Corner Shop"])
+    XCTAssertEqual(try fixture.visits().places().map(\.name), ["Corner Shop"])
+
+    let geocoder = LocalGeocoder(database: try fixture.database())
+    var reasons: [String] = []
+    let results = try geocoder.resolve("corner shop") { reasons.append($0) }
+    XCTAssertEqual(results.map(\.name), ["Corner Shop"])
+    XCTAssertEqual(reasons.count, 1, "the caller must be told that guides were not searched")
+    XCTAssertNotNil(try geocoder.searchCentre())
+  }
+
+  /// A Mac where Maps has never run needs no grant, so it must not be told to
+  /// go and find one.
+  func testAMissingStoreIsMissingRatherThanAPermissionProblem() throws {
+    let home = FileManager.default.temporaryDirectory
+      .appendingPathComponent("apple-tools-maps-no-home-\(UUID().uuidString)")
+    XCTAssertThrowsError(try MapsDatabase.open(home: home)) { error in
+      XCTAssertEqual((error as? MapsStoreError)?.accessFailure, .missing, "\(error)")
     }
   }
 }

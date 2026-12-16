@@ -33,7 +33,13 @@ public struct LocalGeocoder {
   /// 2. Among equals, more visits wins. That is the whole reason to prefer the
   ///    local answer.
   /// 3. A visited place beats a guide place. The user has been to one.
-  public func resolve(_ query: String, limit: Int = 10) throws -> [GeocodeResult] {
+  ///
+  /// A store whose guide join cannot be resolved still answers from visited
+  /// places. `guidesUnavailable` receives the reason, so the caller can say that
+  /// guides were not searched rather than imply that nothing in them matched.
+  public func resolve(
+    _ query: String, limit: Int = 10, guidesUnavailable: (String) -> Void = { _ in }
+  ) throws -> [GeocodeResult] {
     let terms = parseSearchTerms(query).map { $0.lowercased() }
     guard !terms.isEmpty else { return [] }
     let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -56,7 +62,13 @@ public struct LocalGeocoder {
         ))
     }
 
-    for guide in try guides.guides() {
+    var searchable: [Guide] = []
+    do {
+      searchable = try guides.guides()
+    } catch MapsStoreError.schema(let reason) {
+      guidesUnavailable(reason)
+    }
+    for guide in searchable {
       for item in guide.places where containsAllTerms(item.haystackForGeocoding, terms) {
         // A guide place with no coordinate is a row we cannot answer with.
         // Reporting 0,0 would put the reminder in the Gulf of Guinea.

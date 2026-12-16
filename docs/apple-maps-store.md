@@ -217,8 +217,12 @@ CREATE TABLE Z_7PLACES (
 On macOS 26 the same relationship is `Z_6PLACES` (`Z_6COLLECTIONS` /
 `Z_7PLACES`). Core Data names the table `Z_<Collection.Z_ENT>PLACES` and
 the columns from the two entity ids; `apple maps` reads those ids from
-`Z_PRIMARYKEY` (or, if that table is missing, from `sqlite_master`)
-instead of hard-coding either pair.
+`Z_PRIMARYKEY` instead of hard-coding either pair.
+
+🛑 **`Z_PRIMARYKEY` is the only source.** If its ids do not match a table that
+exists, reading guides is a schema error. Nothing searches `sqlite_master` for a
+table that looks like the join: another entity's join can have the same shape,
+and reading it puts places in the wrong guides with no error.
 
 `Z_<n>COLLECTIONS` is a `ZCOLLECTION.Z_PK`; `Z_<m>PLACES` is a
 `ZCOLLECTIONITEM.Z_PK`.
@@ -284,9 +288,12 @@ decoder would work the way `notestore.py` does for Notes bodies.
   header, and sqlite treats a 0- or 1-byte file as a valid empty database. A
   truncated store would read as "opened fine, you have never been anywhere", so
   `MapsDatabase` probes for `ZVISIT`, `ZVISITEDLOCATION` and `ZCOLLECTION`
-  before returning, and resolves the Collection.places join from
-  `Z_PRIMARYKEY` or `sqlite_master`. A store that opens but has no such join
-  is a schema error, not a missing Full Disk Access grant.
+  before returning. A store without them is a schema error, not a missing Full
+  Disk Access grant.
+- **The Collection.places join is resolved only when guides are read.** A store
+  with no such join still answers `places` and `visits`, and `geocode` answers
+  from visited places and says on stderr that guides were not searched. `guides`
+  and `status` report a schema error.
 
 ## Seams for testing
 

@@ -281,11 +281,15 @@ struct Geocode: ParsableCommand {
 
     var results: [GeocodeResult] = []
     var localFailure: String?
+    var guidesFailure: String?
 
     if !networkOnly {
       do {
         let local = LocalGeocoder(database: try openDatabase())
-        results = try local.resolve(query, limit: limit)
+        results = try local.resolve(query, limit: limit) { reason in
+          warn("note: only visited places were searched, not guides (\(reason))")
+          guidesFailure = reason
+        }
       } catch {
         // Without Full Disk Access the local half cannot answer. That is a
         // reason to fall through to the network, not to fail — but it must be
@@ -300,7 +304,7 @@ struct Geocode: ParsableCommand {
     }
 
     if results.isEmpty {
-      if let localFailure { throw GeocodeError.failed(localFailure) }
+      if let failure = localFailure ?? guidesFailure { throw GeocodeError.failed(failure) }
       throw GeocodeError.noResults(
         "Nothing in your visited places or guides matches '\(query)'. "
           + "Drop --local-only to ask Apple Maps.")
@@ -557,6 +561,7 @@ struct Status: ParsableCommand {
     var guideCount = 0
     var orphanLocations = 0
     var orphanItems = 0
+    var visitsReadable = false
     var earliest: Date?
     var latest: Date?
 
@@ -572,6 +577,7 @@ struct Status: ParsableCommand {
       earliest = coverage.earliest
       latest = coverage.latest
       orphanLocations = try visits.orphanedLocationCount()
+      visitsReadable = true
 
       let guides = GuideStore(database: database)
       guideCount = try guides.guides().count
@@ -657,8 +663,12 @@ struct Status: ParsableCommand {
       }
       if stale { print("  \(Style.warning("write-ahead log not replayed; may be stale"))") }
     } else if failure == .schema {
-      print(Style.warning("✗ Maps store schema — cannot read visits and guides"))
+      let unreadable = visitsReadable ? "guides" : "visits and guides"
+      print(Style.warning("✗ Maps store schema — cannot read \(unreadable)"))
       if let readError { print("  \(readError)") }
+      if visitsReadable {
+        print("  \(Style.dim("\(visitCount) visits to \(placeCount) places can still be read"))")
+      }
     } else if failure == .missing {
       print(Style.warning("✗ Maps store — not found"))
       if let readError { print("  \(readError)") }
