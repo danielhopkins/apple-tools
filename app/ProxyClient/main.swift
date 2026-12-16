@@ -29,7 +29,17 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--serve" {
 let socketPath = NSString(string:
     "~/Library/Application Support/apple-tools/tools.sock").expandingTildeInPath
 
-func giveUp() -> Never { exit(250) }
+func giveUp(_ reason: String? = nil) -> Never {
+    if let reason {
+        FileHandle.standardError.write(Data(
+            "error: AppleTools did not run the command: \(reason)\n".utf8))
+    }
+    exit(250)
+}
+
+// 🛑 BEFORE `socket()`. With stdin closed (`<&-`), descriptor 0 is free and the
+// socket would take it, and the tool would get the socket as its stdin.
+if fcntl(STDIN_FILENO, F_GETFD) < 0 { _ = open("/dev/null", O_RDONLY) }
 
 guard FileManager.default.fileExists(atPath: socketPath) else { giveUp() }
 
@@ -51,6 +61,7 @@ let connected = withUnsafePointer(to: &address) {
     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(handle, $0, size) }
 }
 guard connected == 0 else { giveUp() }
+SocketIO.noSigpipe(handle)
 
 // ⚠️ A generous deadline. `apple mail search --field content` reads 40,000
 // message bodies and takes ten seconds on a cold store.
@@ -58,11 +69,25 @@ var deadline = timeval(tv_sec: 1800, tv_usec: 0)
 setsockopt(handle, SOL_SOCKET, SO_RCVTIMEO, &deadline,
            socklen_t(MemoryLayout<timeval>.size))
 
-let request: [String: Any] = ["op": "run", "args": Array(CommandLine.arguments.dropFirst())]
+// 🛑 A TERMINAL BECOMES /dev/null. The tool's output arrives only when the tool
+// ends, so a tool that finds a terminal and asks "Delete it? [y/N]" would wait
+// for an answer to a question nobody can see.
+let input = isatty(STDIN_FILENO) == 1 ? open("/dev/null", O_RDONLY) : STDIN_FILENO
+
+guard let folder = getcwd(nil, 0) else {
+    giveUp("the current folder is not available: \(String(cString: strerror(errno)))")
+}
+
+// 🛑 "run-here", NOT "run" WITH MORE KEYS. An app from before this one ignores
+// what it does not know, so it would run the command with empty input in its own
+// folder. It refuses an op it does not know, and then nothing has run.
+let request: [String: Any] = ["op": "run-here",
+                              "args": Array(CommandLine.arguments.dropFirst()),
+                              "cwd": String(cString: folder)]
 guard var payload = try? JSONSerialization.data(withJSONObject: request) else { giveUp() }
 payload.append(0x0A)
-guard payload.withUnsafeBytes({ write(handle, $0.baseAddress, $0.count) }) == payload.count
-else { giveUp() }
+// The app runs nothing until the newline arrives, so a short write is a 250.
+guard SocketIO.send(handle, payload, descriptor: input) else { giveUp() }
 
 var data = Data()
 var buffer = [UInt8](repeating: 0, count: 65536)
@@ -83,7 +108,12 @@ guard let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any
     exit(74)
 }
 // `ok: false` is a refusal, or a tool that did not start. Nothing ran.
-guard reply["ok"] as? Bool == true else { giveUp() }
+guard reply["ok"] as? Bool == true else {
+    let reason = reply["error"] as? String ?? "it gave no reason"
+    giveUp(reason.hasPrefix("expected {op:\"run\"")
+           ? "the open app is an older version. Quit AppleTools and open it again."
+           : reason)
+}
 
 FileHandle.standardOutput.write((reply["stdout"] as? String ?? "").data(using: .utf8)!)
 FileHandle.standardError.write((reply["stderr"] as? String ?? "").data(using: .utf8)!)
