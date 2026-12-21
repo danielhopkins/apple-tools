@@ -130,6 +130,41 @@ final class EnvelopeIndexTests: XCTestCase {
     XCTAssertEqual(formatAddress(address: "a@b.com", comment: "   "), "a@b.com")
   }
 
+  func testCcRepeatedAsToRowsStaysCcOnly() {
+    // The shape Mail's index holds for some Exchange messages: the Cc address
+    // also appears as five type-0 rows.
+    let rows =
+      [
+        RecipientRow(type: 0, address: "alice@example.com", comment: "Alice"),
+        RecipientRow(type: 0, address: "bob@example.org", comment: "Bob"),
+      ]
+      + Array(repeating: RecipientRow(type: 0, address: "Carol@example.com", comment: ""), count: 5)
+      + [RecipientRow(type: 1, address: "carol@example.com", comment: "")]
+    let (to, cc) = splitRecipients(
+      rows, toHeader: "Alice <alice@example.com>, Bob\n\t<Bob@example.org>")
+    XCTAssertEqual(to, ["Alice <alice@example.com>", "Bob <bob@example.org>"])
+    XCTAssertEqual(cc, ["carol@example.com"])
+  }
+
+  func testAddressInBothToAndCcHeadersStaysInBoth() {
+    let (to, cc) = splitRecipients(
+      [
+        RecipientRow(type: 0, address: "a@b.com", comment: ""),
+        RecipientRow(type: 1, address: "a@b.com", comment: ""),
+      ], toHeader: "a@b.com")
+    XCTAssertEqual(to, ["a@b.com"])
+    XCTAssertEqual(cc, ["a@b.com"])
+  }
+
+  func testOrdinaryRecipientsAreUnchanged() {
+    let (to, cc) = splitRecipients([
+      RecipientRow(type: 0, address: "a@b.com", comment: "Alice"),
+      RecipientRow(type: 1, address: "c@d.com", comment: ""),
+    ])
+    XCTAssertEqual(to, ["Alice <a@b.com>"])
+    XCTAssertEqual(cc, ["c@d.com"])
+  }
+
   // MARK: Message-IDs
 
   func testMessageIDCandidatesCoverBothSpellings() {
