@@ -142,17 +142,24 @@ public struct RecipientRow {
 /// address as several type-0 rows before its one type-1 row, though the
 /// message's To header doesn't list it. Pass the raw To header to drop those
 /// rows; an address the header does list stays in To even when it is also Cc.
+/// Only an address that is also Cc is ever dropped, so a header that spells an
+/// address unusually can't lose an ordinary To recipient.
 public func splitRecipients(_ rows: [RecipientRow], toHeader: String? = nil)
   -> (to: [String], cc: [String])
 {
-  let header = toHeader?.lowercased()
+  // Whole addresses, so ann@example.com doesn't match inside joann@example.com.
+  let listed = toHeader.map { header in
+    Set(
+      header.lowercased().split { $0.isWhitespace || "<>,;:\"()".contains($0) }.map(String.init))
+  }
+  let ccKeys = Set(rows.filter { $0.type == 1 }.map { $0.address.lowercased() })
   var seen: [Int64: Set<String>] = [:]
   var to: [String] = []
   var cc: [String] = []
   for row in rows {
     let isCc = row.type == 1
     let key = row.address.lowercased()
-    if !isCc, let header, !header.contains(key) { continue }
+    if !isCc, let listed, ccKeys.contains(key), !listed.contains(key) { continue }
     let kind: Int64 = isCc ? 1 : 0
     guard seen[kind, default: []].insert(key).inserted else { continue }
     let formatted = formatAddress(address: row.address, comment: row.comment)

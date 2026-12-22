@@ -146,6 +146,24 @@ final class EnvelopeIndexTests: XCTestCase {
     XCTAssertEqual(cc, ["carol@example.com"])
   }
 
+  func testCcAddressInsideALongerToAddressStaysCcOnly() {
+    let (to, cc) = splitRecipients(
+      [
+        RecipientRow(type: 0, address: "joann@example.com", comment: ""),
+        RecipientRow(type: 0, address: "ann@example.com", comment: ""),
+        RecipientRow(type: 1, address: "ann@example.com", comment: ""),
+      ], toHeader: "Joann <joann@example.com>")
+    XCTAssertEqual(to, ["joann@example.com"])
+    XCTAssertEqual(cc, ["ann@example.com"])
+  }
+
+  func testToRecipientTheHeaderSpellsDifferentlyIsKept() {
+    let (to, _) = splitRecipients(
+      [RecipientRow(type: 0, address: "ann@example.com", comment: "")],
+      toHeader: "ann (sales)@example.com")
+    XCTAssertEqual(to, ["ann@example.com"])
+  }
+
   func testAddressInBothToAndCcHeadersStaysInBoth() {
     let (to, cc) = splitRecipients(
       [
