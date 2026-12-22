@@ -124,6 +124,50 @@ public func formatAddress(address: String, comment: String) -> String {
   return name.isEmpty ? address : "\(name) <\(address)>"
 }
 
+/// One `recipients` row: `type` 0 is To, 1 is Cc.
+public struct RecipientRow {
+  public let type: Int64
+  public let address: String
+  public let comment: String
+  public init(type: Int64, address: String, comment: String) {
+    self.type = type
+    self.address = address
+    self.comment = comment
+  }
+}
+
+/// Split index rows into To and Cc, one entry per address.
+///
+/// For some Exchange messages, sent and received, Mail's index repeats each Cc
+/// address as several type-0 rows before its one type-1 row, though the
+/// message's To header doesn't list it. Pass the raw To header to drop those
+/// rows; an address the header does list stays in To even when it is also Cc.
+/// Only an address that is also Cc is ever dropped, so a header that spells an
+/// address unusually can't lose an ordinary To recipient.
+public func splitRecipients(_ rows: [RecipientRow], toHeader: String? = nil)
+  -> (to: [String], cc: [String])
+{
+  // Whole addresses, so ann@example.com doesn't match inside joann@example.com.
+  let listed = toHeader.map { header in
+    Set(
+      header.lowercased().split { $0.isWhitespace || "<>,;:\"()".contains($0) }.map(String.init))
+  }
+  let ccKeys = Set(rows.filter { $0.type == 1 }.map { $0.address.lowercased() })
+  var seen: [Int64: Set<String>] = [:]
+  var to: [String] = []
+  var cc: [String] = []
+  for row in rows {
+    let isCc = row.type == 1
+    let key = row.address.lowercased()
+    if !isCc, let listed, ccKeys.contains(key), !listed.contains(key) { continue }
+    let kind: Int64 = isCc ? 1 : 0
+    guard seen[kind, default: []].insert(key).inserted else { continue }
+    let formatted = formatAddress(address: row.address, comment: row.comment)
+    if isCc { cc.append(formatted) } else { to.append(formatted) }
+  }
+  return (to, cc)
+}
+
 // MARK: - The index
 
 public final class EnvelopeIndex {
@@ -477,21 +521,21 @@ public final class EnvelopeIndex {
   }
 
   /// `type` 0 is To, 1 is Cc, 2 is Bcc.
-  public func recipients(ofMessage rowid: Int64) throws -> (to: [String], cc: [String]) {
+  public func recipients(ofMessage rowid: Int64, toHeader: String? = nil) throws
+    -> (to: [String], cc: [String])
+  {
     let rows = try query(
       """
       SELECT r.type AS type, a.address AS address, a.comment AS comment
       FROM recipients r JOIN addresses a ON r.address = a.ROWID
       WHERE r.message = ? ORDER BY r.position
       """, [.int(rowid)])
-    var to: [String] = []
-    var cc: [String] = []
-    for row in rows {
-      let formatted = formatAddress(
-        address: row["address"] as? String ?? "", comment: row["comment"] as? String ?? "")
-      if (row["type"] as? Int64 ?? 0) == 1 { cc.append(formatted) } else { to.append(formatted) }
-    }
-    return (to, cc)
+    return splitRecipients(
+      rows.map {
+        RecipientRow(
+          type: $0["type"] as? Int64 ?? 0, address: $0["address"] as? String ?? "",
+          comment: $0["comment"] as? String ?? "")
+      }, toHeader: toHeader)
   }
 
   public func attachmentNames(ofMessage rowid: Int64) throws -> [String] {
