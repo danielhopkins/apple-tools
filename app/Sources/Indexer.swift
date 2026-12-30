@@ -157,8 +157,13 @@ final class Indexer: ObservableObject {
 
     var isRunning: Bool { running }
 
+    /// Set at launch when there is no index to write to. ⚠️ Checked here and
+    /// not by each caller, because the ticker, the scheduler, wake, unlock and
+    /// two buttons all end up in the functions below.
+    @Published var blocked = false
+
     func refresh(full: Bool = false, then finished: (() -> Void)? = nil) {
-        guard !running else { finished?(); return }
+        guard !running, !blocked else { finished?(); return }
         guard let script = Paths.indexScript else {
             lastCycleError = "no index.py found. Install apple-tools, or set the "
                 + "toolsRoot default to a checkout."
@@ -272,7 +277,7 @@ final class Indexer: ObservableObject {
     /// ⚠️ `--yes` is right here and nowhere else. There is no terminal to ask
     /// from in a GUI child, and the window asked before calling this.
     func switchModel(to model: String, then finished: (() -> Void)? = nil) {
-        guard !running else { finished?(); return }
+        guard !running, !blocked else { finished?(); return }
         guard let script = Paths.indexScript else {
             lastCycleError = "no index.py found."
             finished?()

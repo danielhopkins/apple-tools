@@ -174,6 +174,9 @@ test:
 	@# bin/apple's proxy fall-through with stubs, and the proxy client's exit
 	@# codes against a fake app.
 	/usr/bin/python3 tests/test-apple-proxy.py
+	@# The app's vault at launch, with real images and a keychain file of its
+	@# own in a temporary folder. It cannot reach the user's index or key.
+	/usr/bin/python3 tests/test-app-vault.py
 
 ## Smoke-check that every tool answers --help and produces JSON
 check: debug

@@ -514,6 +514,30 @@ mail **without** bodies. The window says the list is a guess.
   revocation detection.
 - `SMAppService.mainApp.register()` for launch at login.
 
+## The vault at launch
+
+`Vault.prepare` runs before anything that reads the index, one copy of the app
+at a time (`vault.lock`). It mounts the image, or makes one on a Mac that has no
+index. `tests/test-app-vault.py` covers it with real images
+and a keychain file in a temporary folder.
+
+- 🛑 **A plaintext index is left alone and stays in use.** Nothing moves it into
+  the vault. The Storage pane says that it is not encrypted.
+- 🛑 **A new index is made inside the vault, never in plain text.** When
+  the vault cannot be made, there is no index, and nothing is indexed. The
+  window says why, and the next launch tries again.
+- 🛑 **"No image" means `lstat` answered ENOENT.** A symlink to a drive that is
+  not plugged in, or a folder that cannot be read, is an image nobody can see.
+- 🛑 **A key that exists is used, never replaced.** `KeychainItem` has no update.
+- 🛑 **The key goes into the FILE keychain.** The data protection keychain
+  refuses this app with -34018, because a Developer ID build has no
+  `keychain-access-groups` entitlement. Measured 2026-12-30.
+- `index.creating` marks a new vault that has no index yet. A vault with no
+  index and no marker is one whose index the user deleted from a terminal, and
+  the app does not bring it back.
+- After "Delete the Index", the next launch makes a new, empty vault with a new
+  key. Automatic indexing stays off, so nothing is read until the user asks.
+
 ## Releasing the app
 
 ```

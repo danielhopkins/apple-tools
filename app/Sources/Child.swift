@@ -18,7 +18,9 @@ struct ChildResult {
     var out: String
     var err: String
     var seconds: Double
-    var ok: Bool { status == 0 }
+    /// The deadline stopped it, so `status` is the signal's and says nothing.
+    var timedOut = false
+    var ok: Bool { status == 0 && !timedOut }
 }
 
 enum Child {
@@ -125,7 +127,18 @@ enum Child {
 
         // A deadline, because a wedged Mail can hang an Apple Event for minutes
         // and the scheduler must not be held by one.
-        let deadline = DispatchWorkItem { if task.isRunning { task.terminate() } }
+        //
+        // 🛑 SIGTERM IS A REQUEST. A child that ignores it, or that is stopped,
+        // held the caller for ever, so SIGKILL follows five seconds later.
+        let expired = DispatchSemaphore(value: 0)
+        let deadline = DispatchWorkItem {
+            guard task.isRunning else { return }
+            expired.signal()
+            task.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                if task.isRunning { kill(task.processIdentifier, SIGKILL) }
+            }
+        }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
         task.waitUntilExit()
         deadline.cancel()
@@ -135,7 +148,8 @@ enum Child {
             status: task.terminationStatus,
             out: String(data: outData, encoding: .utf8) ?? "",
             err: String(data: errData, encoding: .utf8) ?? "",
-            seconds: Date().timeIntervalSince(started))
+            seconds: Date().timeIntervalSince(started),
+            timedOut: expired.wait(timeout: .now()) == .success)
     }
 
     /// Run one of the eight tools through the `apple` dispatcher.

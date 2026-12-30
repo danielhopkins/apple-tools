@@ -43,6 +43,13 @@ enum Paths {
     /// The unencrypted location, which is where `lab/` has always put it.
     static let plainDatabase = supportDirectory
         .appendingPathComponent("lab-index.db")
+    /// The key of the encrypted image. Here with the other places, so that a
+    /// test, which has its own `Paths`, cannot reach the real one.
+    static let vaultKey = KeychainItem(service: "com.boulderhopkins.apple-tools.index",
+                                       account: "index-vault")
+    /// `index.py init` takes well under a second. ⚠️ The first python3 on a Mac
+    /// is slow to start, so this is generous.
+    static let initTimeout: TimeInterval = 60
     /// 🛑 The socket stays OUTSIDE the vault. It is a rendezvous point, not
     /// data, and putting it on a volume that unmounts would break every client
     /// the moment the app quit.

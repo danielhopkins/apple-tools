@@ -166,7 +166,7 @@ private struct Rail: View {
             Button(model.indexer.isRunning ? "Indexing…" : "Refresh Now") {
                 model.indexer.refresh()
             }
-            .disabled(model.indexer.isRunning)
+            .disabled(model.indexer.isRunning || model.indexer.blocked)
             .frame(maxWidth: .infinity)
             Toggle("Automatic", isOn: Binding(
                 get: { model.indexer.automatic },
@@ -294,13 +294,22 @@ private struct PaneHeader: View {
             HStack(alignment: .lastTextBaseline, spacing: 20) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(headline).font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(model.indexer.lastCycleError == nil
+                        .foregroundStyle(model.vaultFailure == nil
+                                         && model.indexer.lastCycleError == nil
                                          ? Color.primary : Color.red)
                     Text("every 5 minutes, on wake, on unlock")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 StatusPill(model: model)
+            }
+            if let progress = model.vaultProgress {
+                Text(progress).font(.caption).foregroundStyle(.orange)
+            }
+            // ⚠️ First, because everything below it can be a result of this.
+            if let failure = model.vaultFailure {
+                Text(failure).font(.caption).foregroundStyle(.red)
+                    .textSelection(.enabled).lineLimit(3).help(failure)
             }
             if let failure = model.indexer.lastCycleError {
                 // ⚠️ THREE LINES, AND THE WHOLE THING ON HOVER. One stuck
