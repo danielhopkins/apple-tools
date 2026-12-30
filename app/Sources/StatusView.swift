@@ -1082,7 +1082,8 @@ struct IndexSize: View {
                     .foregroundStyle(model.stats.encrypted ? Color.green : Color.red)
                 Text(model.stats.encrypted
                      ? "Encrypted, AES-256, unlocked while this app runs"
-                     : model.indexer.blocked ? "No index" : "NOT encrypted")
+                     : model.launched && model.indexer.blocked
+                        ? "No index" : "NOT encrypted")
                 Spacer()
                 Text(Format.bytes(model.stats.bytes))
                     .font(.system(.body, design: .monospaced))
@@ -1137,6 +1138,7 @@ struct IndexSize: View {
                 }
             } else {
                 Button("Delete the Index…") { confirming = true }
+                    .disabled(!model.launched || model.vaultProgress != nil)
             }
         }
     }
@@ -1264,7 +1266,10 @@ struct Advanced: View {
                     Text("State").frame(width: 150, alignment: .leading)
                     switch model.search.state {
                     case .running(let pid): Text("answering · pid \(pid)")
-                    case .stopped: Text("starting…").foregroundStyle(.secondary)
+                    case .stopped:
+                        Text(model.launched && model.indexer.blocked
+                             ? "stopped, because there is no index" : "starting…")
+                            .foregroundStyle(.secondary)
                     case .failed(let why): Text(why).foregroundStyle(.red)
                     }
                     Spacer()

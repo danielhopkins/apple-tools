@@ -60,6 +60,8 @@ final class AppModel: ObservableObject {
     private var ticker: Timer?
     @Published private(set) var vaultProgress: String? = nil
     @Published private(set) var vaultFailure: String? = nil
+    /// False until the vault is open, or has failed to open.
+    @Published private(set) var launched = false
 
     func start() {
         // 🛑 READ, DO NOT ASK. The index does not need the app to hold Calendar,
@@ -82,8 +84,9 @@ final class AppModel: ObservableObject {
         // plaintext path, where a Mac with a vault has nothing.
         openVault { [weak self] usable in
             guard let self else { return }
-            // 🛑 NO INDEX, NO INDEXING. The next launch tries again.
+            // 🛑 NO INDEX, NO INDEXING.
             self.indexer.blocked = !usable
+            self.launched = true
             if usable { self.search.start() }
             self.indexer.startScheduling()
             self.diagnostics.check()
@@ -118,10 +121,7 @@ final class AppModel: ObservableObject {
                 }
             }
             Task { @MainActor in
-                self.vaultFailure = launch.failure.map {
-                    launch.usable ? "The encrypted index: \($0)"
-                        : "Nothing is indexed: \($0) The next launch tries again."
-                }
+                self.vaultFailure = launch.failure.map { "Nothing is indexed: \($0)" }
                 self.vault.read()
                 self.vaultProgress = nil
                 ready(launch.usable)
@@ -196,19 +196,27 @@ final class AppModel: ObservableObject {
     /// is what makes it real. Deleting an 812 MB plaintext file leaves it in
     /// every backup; deleting the key makes every one of those copies inert.
     /// So the key goes first, and it goes even if the rest fails.
+    ///
+    /// ⚠️ Nothing is indexed again before the next launch, which makes a new
+    /// and empty index.
     func forgetIndex() {
         indexer.automatic = false
         indexer.saveState()
-        search.stop()
         Vault.destroyKey()
-        Vault.unmount()
-        for target in [Vault.image, Vault.unfinished, Paths.plainDatabase,
-                       URL(fileURLWithPath: Paths.plainDatabase.path + "-wal"),
-                       URL(fileURLWithPath: Paths.plainDatabase.path + "-shm")] {
-            try? FileManager.default.removeItem(at: target)
+        search.stop()
+        vaultProgress = "deleting the index…"
+        indexer.halt {
+            DispatchQueue.global(qos: .userInitiated).async {
+                var outcome = "The index is deleted. The next launch makes a new, empty one."
+                do { try Vault.erase() } catch { outcome = "The delete is not complete: \(error)" }
+                Task { @MainActor in
+                    self.vaultProgress = nil
+                    self.vaultFailure = outcome
+                    self.vault.read()
+                    self.reread()
+                }
+            }
         }
-        vault.read()
-        reread()
     }
 
     /// Read the whole picture in one subprocess, off the main thread.
@@ -282,6 +290,7 @@ final class AppModel: ObservableObject {
         case .reloading: return "reloading…"
         case .idle: break
         }
+        if !launched { return "opening the index…" }
         if indexer.blocked { return "no index — open the window" }
         if case .failed = search.state { return "search endpoint down" }
         if facts.backlog > 0 { return "\(facts.backlog) chunks to embed" }

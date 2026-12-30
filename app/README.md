@@ -521,8 +521,9 @@ at a time (`vault.lock`). It mounts the image, or makes one on a Mac that has no
 index. `tests/test-app-vault.py` covers it with real images
 and a keychain file in a temporary folder.
 
-- 🛑 **A plaintext index is left alone and stays in use.** Nothing moves it into
-  the vault. The Storage pane says that it is not encrypted.
+- 🛑 **A plaintext index is left alone.** Nothing moves it into the vault. It
+  stays in use when there is no image, and the Storage pane says that it is not
+  encrypted. When there is an image that does not mount, nothing is indexed.
 - 🛑 **A new index is made inside the vault, never in plain text.** When
   the vault cannot be made, there is no index, and nothing is indexed. The
   window says why, and the next launch tries again.

@@ -53,6 +53,18 @@ final class Vault: ObservableObject {
         mountPoint.appendingPathComponent("lab-index.db")
     }
 
+    /// The index, wherever it is. See `Paths.database`.
+    ///
+    /// 🛑 WITH AN IMAGE THAT IS NOT MOUNTED, THE ANSWER IS THE VAULT, where
+    /// nothing is. The plaintext path would send the next ingest into an old
+    /// plaintext index, outside the encryption, as soon as a mount failed or
+    /// somebody detached the volume.
+    nonisolated static var database: URL {
+        if FileManager.default.fileExists(atPath: databaseInVault.path) { return databaseInVault }
+        let noImage = (try? isAbsent(image)) ?? false
+        return noImage || mountedNow() ? Paths.plainDatabase : databaseInVault
+    }
+
     /// Present from the moment the app starts to make a NEW vault until the
     /// empty index is in it. An image with no index and no marker is one whose
     /// index the user deleted, and that must not come back by itself.
@@ -139,41 +151,37 @@ final class Vault: ObservableObject {
     // MARK: - hdiutil
 
     /// Run `hdiutil` with the key on STDIN.
-    @discardableResult
-    nonisolated private static func hdiutil(_ arguments: [String], key: String?) throws -> String {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        task.arguments = arguments
-        let input = Pipe(), out = Pipe(), err = Pipe()
-        task.standardInput = input
-        task.standardOutput = out
-        task.standardError = err
-        try task.run()
-        if let key {
-            input.fileHandleForWriting.write(key.data(using: .utf8)!)
+    ///
+    /// ⚠️ NO `-quiet` on the calls that must work. It silences stderr too, and
+    /// the log then said "hdiutil attach failed: " and stopped.
+    nonisolated private static func hdiutil(_ arguments: [String], key: String?,
+                                            timeout: TimeInterval = Paths.hdiutilTimeout) throws {
+        let result = Child.run(Paths.hdiutil, arguments, timeout: timeout,
+                               input: key.map { Data($0.utf8) })
+        guard !result.ok else { return }
+        let name = "hdiutil \(arguments.first ?? "")"
+        if result.timedOut {
+            throw Failure("\(name) did not finish in \(Int(timeout)) seconds")
         }
-        input.fileHandleForWriting.closeFile()
-        let stdout = out.fileHandleForReading.readDataToEndOfFile()
-        let stderr = err.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else {
-            // ⚠️ NO `-quiet` on the calls that must work. It silences stderr
-            // too, and the log then said "hdiutil attach failed: " and stopped.
-            let said = (String(data: stderr, encoding: .utf8) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw Failure("hdiutil \(arguments.first ?? "") failed: "
-                          + (said.isEmpty ? "exit \(task.terminationStatus)" : said))
-        }
-        return String(data: stdout, encoding: .utf8) ?? ""
+        // ⚠️ macOS 27.3 puts a deprecation WARNING above the real error.
+        let said = result.err.split(separator: "\n").filter { !$0.contains("WARNING:") }
+        throw Failure(said.isEmpty ? "\(name) failed: exit \(result.status)"
+                                   : said.joined(separator: " · "))
     }
 
     /// Create the image. ⚠️ A sparse bundle only uses what it holds, so the
     /// size below is a ceiling, not an allocation.
+    ///
+    /// 🛑 UNDER ANOTHER NAME, then renamed. A creation that is stopped half way
+    /// leaves something that is not an image, and under the real name it would
+    /// be taken for the user's vault at every launch after that.
     nonisolated static func create(gigabytes: Int = 40) throws {
         guard try isAbsent(image) else {
             throw Failure("there is an encrypted image already; it was not replaced")
         }
         let key = try keyForNewImage()
+        let half = Paths.supportDirectory.appendingPathComponent("index.new.sparsebundle")
+        try? FileManager.default.removeItem(at: half)
         try hdiutil(["create",
                      "-size", "\(gigabytes)g",
                      "-type", "SPARSEBUNDLE",
@@ -181,7 +189,11 @@ final class Vault: ObservableObject {
                      "-volname", volumeName,
                      "-encryption", "AES-256",
                      "-stdinpass",
-                     image.path], key: key)
+                     half.path], key: key)
+        // RENAME_EXCL: never over something that appeared in the meantime.
+        guard renamex_np(half.path, image.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw Failure("cannot name the new image: " + String(cString: strerror(errno)))
+        }
     }
 
     nonisolated static func mount() throws {
@@ -208,13 +220,44 @@ final class Vault: ObservableObject {
     nonisolated static func compact() {
         guard FileManager.default.fileExists(atPath: image.path),
               let key = try? Paths.vaultKey.read() else { return }
-        _ = try? hdiutil(["compact", image.path, "-stdinpass", "-quiet"], key: key)
+        // 🛑 NO TIMEOUT. This one rewrites an image that holds the index, and a
+        // stop in the middle could damage it.
+        try? hdiutil(["compact", image.path, "-stdinpass", "-quiet"], key: key,
+                     timeout: .infinity)
     }
 
     nonisolated static func unmount() {
         // ⚠️ Best effort. A busy volume refuses, and forcing it while an ingest
         // is writing would corrupt the index.
-        _ = try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil)
+        try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil)
+    }
+
+    /// Delete the index, the image and the key. Call it when no ingest runs.
+    ///
+    /// 🛑 THE KEY FIRST, and it goes even if the rest fails: without it the
+    /// image is unreadable from the next detach on, and so is every backup.
+    ///
+    /// 🛑 A MOUNTED IMAGE IS NOT DELETED. Its files would go while a process
+    /// still reads and writes them, and it would stay mounted with no file.
+    nonisolated static func erase(patience: TimeInterval = 10) throws {
+        destroyKey()
+        // ⚠️ The search endpoint was only just told to stop.
+        let deadline = Date().addingTimeInterval(patience)
+        while mountedNow() {
+            unmount()
+            guard mountedNow() else { break }
+            guard Date() < deadline else {
+                throw Failure("the key is deleted, but another process still uses the "
+                              + "index, so its files are still there. Quit AppleTools, open "
+                              + "it, and use \u{201c}Delete the Index\u{2026}\u{201d} again.")
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        let plain = Paths.plainDatabase.path
+        for path in [image.path, unfinished.path, plain, plain + "-wal", plain + "-shm"]
+        where try !isAbsent(URL(fileURLWithPath: path)) {
+            try FileManager.default.removeItem(atPath: path)
+        }
     }
 }
 
@@ -222,39 +265,33 @@ final class Vault: ObservableObject {
 
 extension Vault {
     struct Launch {
-        /// What went wrong, for the window. The index may still be usable.
+        /// Why there is no index to use, for the window. 🛑 Nothing may be
+        /// indexed while this is set, and nothing may be put in its place.
         var failure: String?
-        /// False when there is nothing to index into. 🛑 Then nothing may be
-        /// indexed, and nothing may be put in its place.
-        var usable: Bool
+        var usable: Bool { failure == nil }
     }
 
     /// Everything the launch does to the vault: mount it, or make it on a Mac
     /// that has no index.
     ///
-    /// 🛑 A PLAINTEXT INDEX IS LEFT ALONE, and stays in use. It is from before
-    /// the vault or from a terminal. Moving it in ends with deleting a file
+    /// 🛑 A PLAINTEXT INDEX IS LEFT ALONE. It is from before the vault or from a
+    /// terminal, and it stays in use when there is no vault it could be an old
+    /// copy of. Moving it in ends with deleting a file
     /// full of the user's mail, so it is not something a launch does by itself.
     nonisolated static func prepare(wait: TimeInterval = 120,
                                     log: @escaping (String) -> Void) -> Launch {
-        var failure: String?
         do {
             try whileLocked(wait: wait, log: log) {
                 if try !isAbsent(image), !mountedNow() { try mount() }
-                try createIndexIfNeeded(log: log)
+                do { try createIndexIfNeeded(log: log) } catch {
+                    throw Failure("cannot create the index: \(error). The next launch tries again.")
+                }
+                try checkThereIsAnIndex()
             }
+            return Launch(failure: nil)
         } catch {
-            // One sentence, because the window puts another one after it.
-            failure = "\(error)".hasSuffix(".") ? "\(error)" : "\(error)."
+            return Launch(failure: "\(error)".hasSuffix(".") ? "\(error)" : "\(error).")
         }
-        let usable = indexIsUsable()
-        if !usable, failure == nil {
-            // The user deleted the index from a terminal, and only the user
-            // brings it back: this app would index everything again at once.
-            failure = "the index was deleted from the vault. To start a new "
-                + "one, use \u{201c}Delete the Index\u{2026}\u{201d}."
-        }
-        return Launch(failure: failure, usable: usable)
     }
 
     /// 🛑 ONE COPY OF THE APP AT A TIME. Two copies at once both found no index
@@ -273,6 +310,9 @@ extension Vault {
         let deadline = Date().addingTimeInterval(wait)
         var told = false
         while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else {
+                throw Failure("cannot lock \(path): " + String(cString: strerror(errno)))
+            }
             guard Date() < deadline else {
                 throw Failure("another copy of AppleTools is still opening the index")
             }
@@ -282,12 +322,21 @@ extension Vault {
         try body()
     }
 
-    /// Whether the path the indexer gets, `Paths.database`, is a real index.
-    nonisolated private static func indexIsUsable() -> Bool {
-        let database = Paths.database
-        guard FileManager.default.fileExists(atPath: database.path) else { return false }
-        guard database == databaseInVault else { return true }
-        return mountedNow() && ((try? isAbsent(unfinished)) ?? false)
+    /// Say why the path the indexer gets, `database`, is not a real index.
+    nonisolated private static func checkThereIsAnIndex() throws {
+        let database = Self.database
+        if FileManager.default.fileExists(atPath: database.path) {
+            guard database == databaseInVault, try !isAbsent(unfinished) else { return }
+            throw Failure("the index in the vault is not finished")
+        }
+        if try !isAbsent(database) {
+            throw Failure("\(database.path) is a link to a file that is not there")
+        }
+        // The user deleted the index from a terminal, and only the user brings
+        // it back: this app would index everything again at once.
+        throw Failure("the index was deleted from the vault. To start a new one, "
+                      + "use \u{201c}Delete the Index\u{2026}\u{201d}, then quit "
+                      + "AppleTools and open it again.")
     }
 
     /// Make an empty index on a Mac that has none.
@@ -319,7 +368,7 @@ extension Vault {
             if try isAbsent(databaseInVault), !noPlain { return }
         }
         guard let script = Paths.indexScript else {
-            throw Failure("cannot create the index: no index.py found")
+            throw Failure("no index.py found")
         }
         log("creating the index…")
         if noImage {
@@ -338,7 +387,7 @@ extension Vault {
                 ? "index.py did not finish in \(Int(Paths.initTimeout)) seconds"
                 : result.err.split(separator: "\n").last.map(String.init)
                     ?? "exit \(result.status)"
-            throw Failure("cannot create the index: \(detail)")
+            throw Failure(detail)
         }
         try FileManager.default.removeItem(at: unfinished)
     }

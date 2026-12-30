@@ -34,11 +34,7 @@ enum Paths {
     /// every caller must follow it. A cached copy sends `vec daemon` at the old
     /// plaintext file, which then answers searches out of a stale index that
     /// nobody is updating any more.
-    static var database: URL {
-        let inVault = Vault.databaseInVault
-        if FileManager.default.fileExists(atPath: inVault.path) { return inVault }
-        return plainDatabase
-    }
+    static var database: URL { Vault.database }
 
     /// The unencrypted location, which is where `lab/` has always put it.
     static let plainDatabase = supportDirectory
@@ -50,6 +46,10 @@ enum Paths {
     /// `index.py init` takes well under a second. ⚠️ The first python3 on a Mac
     /// is slow to start, so this is generous.
     static let initTimeout: TimeInterval = 60
+    static let hdiutil = URL(fileURLWithPath: "/usr/bin/hdiutil")
+    /// Seconds are normal. ⚠️ An image that was not detached cleanly is checked
+    /// first, and that can take minutes.
+    static let hdiutilTimeout: TimeInterval = 300
     /// 🛑 The socket stays OUTSIDE the vault. It is a rendezvous point, not
     /// data, and putting it on a volume that unmounts would break every client
     /// the moment the app quit.
