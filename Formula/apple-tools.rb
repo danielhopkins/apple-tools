@@ -1,8 +1,8 @@
 class AppleTools < Formula
   desc "Local CLIs for Notes, Mail, Messages, Phone, Maps, Reminders, Calendar, Contacts"
   homepage "https://github.com/danielhopkins/apple-tools"
-  url "https://github.com/danielhopkins/apple-tools/releases/download/v26.1102.0/apple-tools-26.1102.0.tar.gz"
-  sha256 "405dcbccea88f4221b7575e407f9723eed4d365b44dbeb4b189c501d09d5356c"
+  url "https://github.com/danielhopkins/apple-tools/releases/download/v26.1230.0/apple-tools-26.1230.0.tar.gz"
+  sha256 "86c73d9ab0d12d10dc06fc5a8e573b5b8c0bbb0e638b058d44c490f558a6c4bd"
   license "MIT"
 
   depends_on :macos
