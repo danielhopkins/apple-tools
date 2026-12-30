@@ -50,7 +50,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-VERSION = "26.1102.0"
+VERSION = "26.1230.0"
 NAME = "shopping"
 
 HOME = os.path.expanduser("~")
