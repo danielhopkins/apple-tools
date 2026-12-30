@@ -60,6 +60,8 @@ final class AppModel: ObservableObject {
     private var ticker: Timer?
     @Published private(set) var vaultProgress: String? = nil
     @Published private(set) var vaultFailure: String? = nil
+    /// False until the vault is open, or has failed to open.
+    @Published private(set) var launched = false
 
     func start() {
         // 🛑 READ, DO NOT ASK. The index does not need the app to hold Calendar,
@@ -78,11 +80,14 @@ final class AppModel: ObservableObject {
         loginItem.enableOnFirstRun()
         // 🛑 THE VAULT COMES BEFORE EVERYTHING THAT READS THE INDEX. The
         // database path moves when the vault mounts, and `vec daemon` is given
-        // that path once, at launch. Starting it first points it at a
-        // plaintext file that is about to be deleted.
-        openVault { [weak self] in
+        // that path once, at launch. Starting it first points it at the
+        // plaintext path, where a Mac with a vault has nothing.
+        openVault { [weak self] usable in
             guard let self else { return }
-            self.search.start()
+            // 🛑 NO INDEX, NO INDEXING.
+            self.indexer.blocked = !usable
+            self.launched = true
+            if usable { self.search.start() }
             self.indexer.startScheduling()
             self.diagnostics.check()
             // 🛑 OFF unless the user turned it on. See ToolProxy.swift.
@@ -92,26 +97,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Mount the encrypted index, moving a plaintext one in the first time.
+    /// Mount the encrypted index, or make an empty one on a new Mac.
     ///
-    /// ⚠️ OFF THE MAIN THREAD. The move copies 812 MB on this machine, and a
-    /// spinning menu bar is not the same thing as a hung one.
-    private func openVault(then ready: @escaping () -> Void) {
+    /// ⚠️ OFF THE MAIN THREAD. `hdiutil` takes seconds, and another copy of the
+    /// app can hold the lock for longer.
+    private func openVault(then ready: @escaping (_ usable: Bool) -> Void) {
         vault.read()
         DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                if FileManager.default.fileExists(atPath: Vault.image.path),
-                   !(try Vault.mountedNow()) {
-                    try Vault.mount()
-                }
-                _ = try Vault.migrateIfNeeded { line in
-                    Task { @MainActor in self.vaultProgress = line }
-                }
-            } catch {
-                // 🛑 Write it down. This runs before any window exists, so a
-                // failure that lives only in a @Published property is a failure
-                // nobody can read.
-                let note = "\(Date()): \(error)\n"
+            let launch = Vault.prepare { line in
+                Task { @MainActor in self.vaultProgress = line }
+            }
+            if let failure = launch.failure {
+                // 🛑 Write it down as well. This runs before any window exists,
+                // and the window forgets it at the next launch.
+                let note = "\(Date()): \(failure)\n"
                 let path = Paths.logDirectory.appendingPathComponent("vault.log")
                 if let handle = try? FileHandle(forWritingTo: path) {
                     handle.seekToEndOfFile()
@@ -120,12 +119,12 @@ final class AppModel: ObservableObject {
                 } else {
                     try? note.write(to: path, atomically: true, encoding: .utf8)
                 }
-                Task { @MainActor in self.vaultFailure = "\(error)" }
             }
             Task { @MainActor in
+                self.vaultFailure = launch.failure.map { "Nothing is indexed: \($0)" }
                 self.vault.read()
                 self.vaultProgress = nil
-                ready()
+                ready(launch.usable)
             }
         }
     }
@@ -197,19 +196,27 @@ final class AppModel: ObservableObject {
     /// is what makes it real. Deleting an 812 MB plaintext file leaves it in
     /// every backup; deleting the key makes every one of those copies inert.
     /// So the key goes first, and it goes even if the rest fails.
+    ///
+    /// ⚠️ Nothing is indexed again before the next launch, which makes a new
+    /// and empty index.
     func forgetIndex() {
         indexer.automatic = false
         indexer.saveState()
-        search.stop()
         Vault.destroyKey()
-        Vault.unmount()
-        for target in [Vault.image, Paths.plainDatabase,
-                       URL(fileURLWithPath: Paths.plainDatabase.path + "-wal"),
-                       URL(fileURLWithPath: Paths.plainDatabase.path + "-shm")] {
-            try? FileManager.default.removeItem(at: target)
+        search.stop()
+        vaultProgress = "deleting the index…"
+        indexer.halt {
+            DispatchQueue.global(qos: .userInitiated).async {
+                var outcome = "The index is deleted. The next launch makes a new, empty one."
+                do { try Vault.erase() } catch { outcome = "The delete is not complete: \(error)" }
+                Task { @MainActor in
+                    self.vaultProgress = nil
+                    self.vaultFailure = outcome
+                    self.vault.read()
+                    self.reread()
+                }
+            }
         }
-        vault.read()
-        reread()
     }
 
     /// Read the whole picture in one subprocess, off the main thread.
@@ -283,6 +290,8 @@ final class AppModel: ObservableObject {
         case .reloading: return "reloading…"
         case .idle: break
         }
+        if !launched { return "opening the index…" }
+        if indexer.blocked { return "no index — open the window" }
         if case .failed = search.state { return "search endpoint down" }
         if facts.backlog > 0 { return "\(facts.backlog) chunks to embed" }
         guard let when = indexer.lastCycleFinished else { return "not indexed yet" }
@@ -292,7 +301,7 @@ final class AppModel: ObservableObject {
     var healthy: Bool {
         if case .running = search.state {} else { return false }
         if !grants.entries.allSatisfy(\.settled) { return false }
-        return indexer.lastCycleError == nil && diagnostics.latest.blocked.isEmpty
+        return vaultFailure == nil && indexer.lastCycleError == nil && diagnostics.latest.blocked.isEmpty
     }
 }
 
@@ -416,7 +425,7 @@ struct MenuContent: View {
         Button(model.indexer.isRunning ? "Indexing…" : "Refresh Now") {
             model.indexer.refresh()
         }
-        .disabled(model.indexer.isRunning)
+        .disabled(model.indexer.isRunning || model.indexer.blocked)
         Toggle("Index Automatically", isOn: Binding(
             get: { model.indexer.automatic },
             set: { model.indexer.automatic = $0; model.indexer.saveState() }))

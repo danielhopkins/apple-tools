@@ -1082,7 +1082,8 @@ struct IndexSize: View {
                     .foregroundStyle(model.stats.encrypted ? Color.green : Color.red)
                 Text(model.stats.encrypted
                      ? "Encrypted, AES-256, unlocked while this app runs"
-                     : "NOT encrypted")
+                     : model.launched && model.indexer.blocked
+                        ? "No index" : "NOT encrypted")
                 Spacer()
                 Text(Format.bytes(model.stats.bytes))
                     .font(.system(.body, design: .monospaced))
@@ -1093,6 +1094,11 @@ struct IndexSize: View {
                 .lineLimit(1).truncationMode(.middle)
             if let progress = model.vaultProgress {
                 Note(progress, tint: .orange)
+            }
+            if model.stats.loaded, !model.stats.encrypted, !model.indexer.blocked {
+                Note("This index is a plain file from before the encrypted "
+                     + "vault. It stays in use, and the app does not move it.",
+                     tint: .orange)
             }
             // 🛑 SAY THE LIMIT OUT LOUD, and say it once. A reader who takes
             // "encrypted" at face value assumes more than this delivers.
@@ -1132,6 +1138,7 @@ struct IndexSize: View {
                 }
             } else {
                 Button("Delete the Index…") { confirming = true }
+                    .disabled(!model.launched || model.vaultProgress != nil)
             }
         }
     }
@@ -1259,7 +1266,10 @@ struct Advanced: View {
                     Text("State").frame(width: 150, alignment: .leading)
                     switch model.search.state {
                     case .running(let pid): Text("answering · pid \(pid)")
-                    case .stopped: Text("starting…").foregroundStyle(.secondary)
+                    case .stopped:
+                        Text(model.launched && model.indexer.blocked
+                             ? "stopped, because there is no index" : "starting…")
+                            .foregroundStyle(.secondary)
                     case .failed(let why): Text(why).foregroundStyle(.red)
                     }
                     Spacer()

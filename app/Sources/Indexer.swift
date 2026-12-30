@@ -54,7 +54,15 @@ final class Indexer: ObservableObject {
     @Published private(set) var sourcesAreStale = false
 
     private let queue = DispatchQueue(label: "com.boulderhopkins.apple-tools.indexer")
-    private var running = false
+    private var running = false {
+        didSet {
+            guard !running else { return }
+            let waiting = whenIdle
+            whenIdle = []
+            waiting.forEach { $0() }
+        }
+    }
+    private var whenIdle: [() -> Void] = []
     /// 🛑 Written on the work queue, read from the main actor by `cancel()`.
     /// A plain property here is a data race, and the symptom would be a
     /// cancel that sometimes terminates nothing — the exact bug this field
@@ -67,6 +75,17 @@ final class Indexer: ObservableObject {
     private nonisolated var current: Process? {
         get { currentLock.lock(); defer { currentLock.unlock() }; return _current }
         set { currentLock.lock(); _current = newValue; currentLock.unlock() }
+    }
+    /// Set by `halt`, under the same lock. A running cycle starts no more
+    /// children once it is.
+    private nonisolated(unsafe) var _halted = false
+    private nonisolated var halted: Bool {
+        currentLock.lock(); defer { currentLock.unlock() }; return _halted
+    }
+    private nonisolated func track(_ task: Process) {
+        current = task
+        // ⚠️ `halt` can come between the check and this child's start.
+        if halted { Child.stop(task, SIGTERM) }
     }
     private var scheduler: NSBackgroundActivityScheduler?
     private let state = Paths.supportDirectory.appendingPathComponent("app-state.json")
@@ -157,8 +176,22 @@ final class Indexer: ObservableObject {
 
     var isRunning: Bool { running }
 
+    /// True until the launch has found an index to write to. ⚠️ Checked here
+    /// and not by each caller, because the ticker, the scheduler, wake, unlock
+    /// and two buttons all end up in the functions below.
+    @Published var blocked = true
+
+    /// Stop the running cycle, start no other, and say when it is over.
+    func halt(then done: @escaping () -> Void) {
+        blocked = true
+        guard running else { done(); return }
+        whenIdle.append(done)
+        currentLock.lock(); _halted = true; currentLock.unlock()
+        cancel()
+    }
+
     func refresh(full: Bool = false, then finished: (() -> Void)? = nil) {
-        guard !running else { finished?(); return }
+        guard !running, !blocked else { finished?(); return }
         guard let script = Paths.indexScript else {
             lastCycleError = "no index.py found. Install apple-tools, or set the "
                 + "toolsRoot default to a checkout."
@@ -180,7 +213,7 @@ final class Indexer: ObservableObject {
             var sawChange = false
             var failures: [String] = []
 
-            for source in order {
+            for source in order where !self.halted {
                 Task { @MainActor in self.phase = .ingesting(source: source) }
 
                 var arguments = [script.path, "--db", Paths.database.path,
@@ -192,7 +225,7 @@ final class Indexer: ObservableObject {
                 if full { arguments.append("--full") }
 
                 let result = Child.run(Paths.python, arguments, timeout: 3600,
-                                       onStart: { [weak self] in self?.current = $0 })
+                                       onStart: { [weak self] in self?.track($0) })
                 var run = SourceRun(source: source)
                 run.seconds = result.seconds
                 if result.ok {
@@ -211,7 +244,7 @@ final class Indexer: ObservableObject {
                 Task { @MainActor in self.runs[source] = run }
             }
 
-            if sawChange {
+            if sawChange, !self.halted {
                 Task { @MainActor in self.phase = .embedding }
                 // 🛑 NO `--model` HERE ANY MORE. It was hard-coded to
                 // `e5-small-coreml`, so the app kept embedding under that name
@@ -222,7 +255,7 @@ final class Indexer: ObservableObject {
                                        [script.path, "--db", Paths.database.path,
                                         "embed"],
                                        timeout: 6 * 3600,
-                                       onStart: { [weak self] in self?.current = $0 })
+                                       onStart: { [weak self] in self?.track($0) })
                 if !result.ok {
                     failures.append("embed: " + (result.err.split(separator: "\n")
                         .last.map(String.init) ?? "exit \(result.status)"))
@@ -238,10 +271,13 @@ final class Indexer: ObservableObject {
             // ⚠️ Failure is ignored on purpose. Nothing about indexing or
             // searching depends on this, and a broken report must never make
             // a healthy cycle report an error.
-            _ = Child.run(Paths.python,
-                          [script.path, "--db", Paths.database.path,
-                           "people", "--ensure"],
-                          timeout: 600)
+            if !self.halted {
+                _ = Child.run(Paths.python,
+                              [script.path, "--db", Paths.database.path,
+                               "people", "--ensure"],
+                              timeout: 600,
+                              onStart: { [weak self] in self?.track($0) })
+            }
 
             self.current = nil
             Task { @MainActor in
@@ -252,7 +288,7 @@ final class Indexer: ObservableObject {
                 self.phase = .idle
                 self.running = false
                 self.lastCycleFinished = Date()
-                self.lastCycleError = failures.isEmpty ? nil : failures.joined(separator: "; ")
+                self.lastCycleError = failures.isEmpty || self.halted ? nil : failures.joined(separator: "; ")
                 if full { self.lastFullSweep = Date() }
                 self.saveState()
                 finished?()
@@ -272,7 +308,7 @@ final class Indexer: ObservableObject {
     /// ⚠️ `--yes` is right here and nowhere else. There is no terminal to ask
     /// from in a GUI child, and the window asked before calling this.
     func switchModel(to model: String, then finished: (() -> Void)? = nil) {
-        guard !running else { finished?(); return }
+        guard !running, !blocked else { finished?(); return }
         guard let script = Paths.indexScript else {
             lastCycleError = "no index.py found."
             finished?()
@@ -290,7 +326,7 @@ final class Indexer: ObservableObject {
                 [script.path, "--db", Paths.database.path,
                  "model", model, "--yes"],
                 timeout: 12 * 3600,
-                onStart: { [weak self] in self?.current = $0 })
+                onStart: { [weak self] in self?.track($0) })
             self.current = nil
             let failure = result.ok ? nil : Self.summarise(result.err, status: result.status)
             Task { @MainActor in
@@ -363,7 +399,9 @@ final class Indexer: ObservableObject {
         currentLock.lock()
         let task = _current
         currentLock.unlock()
-        task?.terminate()
+        // ⚠️ With what it started. `apple mail` under an ingest holds the pipes,
+        // and the cycle waits for those.
+        if let task { Child.stop(task, SIGTERM) }
     }
 
     // MARK: - what survives a restart

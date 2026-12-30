@@ -18,7 +18,9 @@ struct ChildResult {
     var out: String
     var err: String
     var seconds: Double
-    var ok: Bool { status == 0 }
+    /// The deadline stopped it, so `status` is the signal's and says nothing.
+    var timedOut = false
+    var ok: Bool { status == 0 && !timedOut }
 }
 
 enum Child {
@@ -92,6 +94,7 @@ enum Child {
     static func run(_ executable: URL, _ arguments: [String],
                     extraEnvironment: [String: String] = [:],
                     timeout: TimeInterval = 900,
+                    input: Data? = nil,
                     onStart: ((Process) -> Void)? = nil) -> ChildResult {
         let started = Date()
         let task = Process()
@@ -101,21 +104,29 @@ enum Child {
         let outPipe = Pipe(), errPipe = Pipe()
         task.standardOutput = outPipe
         task.standardError = errPipe
-        task.standardInput = FileHandle.nullDevice
+        let inPipe = input.map { _ in Pipe() }
+        task.standardInput = inPipe ?? FileHandle.nullDevice
 
         var outData = Data(), errData = Data()
+        let lock = NSLock()
         let group = DispatchGroup()
         for (pipe, sink) in [(outPipe, { outData.append($0) }),
                              (errPipe, { errData.append($0) })]
                 as [(Pipe, (Data) -> Void)] {
             group.enter()
             DispatchQueue.global().async {
-                sink(pipe.fileHandleForReading.readDataToEndOfFile())
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                lock.lock(); sink(data); lock.unlock()
                 group.leave()
             }
         }
 
+        // Its exit counts like the end of its output: `group` is empty when all
+        // three have happened.
+        group.enter()
+        task.terminationHandler = { _ in group.leave() }
         do { try task.run() } catch {
+            group.leave()
             return ChildResult(status: 127, out: "",
                                err: "cannot run \(executable.path): \(error)",
                                seconds: 0)
@@ -123,19 +134,45 @@ enum Child {
 
         onStart?(task)
 
+        if let input, let handle = inPipe?.fileHandleForWriting {
+            // ⚠️ A child that is gone already must not take the app with it.
+            _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+            try? handle.write(contentsOf: input)
+            try? handle.close()
+        }
+
         // A deadline, because a wedged Mail can hang an Apple Event for minutes
         // and the scheduler must not be held by one.
-        let deadline = DispatchWorkItem { if task.isRunning { task.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
-        task.waitUntilExit()
-        deadline.cancel()
-        group.wait()
+        //
+        // 🛑 SIGTERM IS A REQUEST, so SIGKILL follows. And after that this
+        // returns whatever happens: a grandchild that left the group can hold
+        // the pipes open for ever.
+        var timedOut = false
+        if group.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            stop(task, SIGTERM)
+            if group.wait(timeout: .now() + 5) == .timedOut {
+                stop(task, SIGKILL)
+                _ = group.wait(timeout: .now() + 5)
+            }
+        }
 
+        lock.lock(); defer { lock.unlock() }
         return ChildResult(
-            status: task.terminationStatus,
+            // ⚠️ `terminationStatus` raises while the child runs.
+            status: task.isRunning ? -1 : task.terminationStatus,
             out: String(data: outData, encoding: .utf8) ?? "",
             err: String(data: errData, encoding: .utf8) ?? "",
-            seconds: Date().timeIntervalSince(started))
+            seconds: Date().timeIntervalSince(started),
+            timedOut: timedOut)
+    }
+
+    /// Signal a child and everything it started. `Process` gives each child its
+    /// own process group (measured on macOS 27), so this does not reach the app.
+    static func stop(_ task: Process, _ signal: Int32) {
+        if kill(-task.processIdentifier, signal) != 0, task.isRunning {
+            kill(task.processIdentifier, signal)
+        }
     }
 
     /// Run one of the eight tools through the `apple` dispatcher.
