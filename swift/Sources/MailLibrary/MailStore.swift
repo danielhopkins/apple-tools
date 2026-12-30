@@ -316,7 +316,9 @@ public final class MailStore {
     }
 
     let parsed = try readEmlx(at: path)
-    let (to, cc) = try index.recipients(ofMessage: summary.rowid)
+    let toFields = parsed.headers.all("To")
+    let (to, cc) = try index.recipients(
+      ofMessage: summary.rowid, toHeader: toFields.isEmpty ? nil : toFields.joined(separator: ", "))
     return ExportedMessage(
       summary: summary,
       to: to, cc: cc,
