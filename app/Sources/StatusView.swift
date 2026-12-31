@@ -1097,7 +1097,8 @@ struct IndexSize: View {
             }
             if model.stats.loaded, !model.stats.encrypted, !model.indexer.blocked {
                 Note("This index is a plain file from before the encrypted "
-                     + "vault. It stays in use, and the app does not move it.",
+                     + "vault. It stays in use until the app can move it into "
+                     + "the vault. The app tries that at each launch.",
                      tint: .orange)
             }
             // 🛑 SAY THE LIMIT OUT LOUD, and say it once. A reader who takes

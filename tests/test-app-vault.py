@@ -8,6 +8,7 @@ real key, so neither can be reached from here. Nothing here runs the app.
 
     /usr/bin/python3 tests/test-app-vault.py
 """
+import fcntl
 import json
 import os
 import shutil
@@ -79,13 +80,36 @@ import Foundation
         }
     }
 
+    /// What happens to the app, or beside it, just before a step.
+    static func interrupt(_ what: String) {
+        let plain = Paths.plainDatabase.path
+        switch what {
+        case "kill": kill(getpid(), SIGKILL)
+        case "unmount": Vault.unmount()
+        case "forget": unlink(plain)
+        case "immutable": chflags(plain, UInt32(UF_IMMUTABLE))
+        case "write":
+            let result = Child.run(Paths.python, ["-c", \"\"\"
+                import sqlite3, sys
+                sqlite3.connect(sys.argv[1], timeout=0.2).execute("DELETE FROM record")
+                \"\"\", plain])
+            try! result.err.write(to: Paths.supportDirectory.appendingPathComponent("write-said"),
+                                  atomically: true, encoding: .utf8)
+        default: fatalError(what)
+        }
+    }
+
     @MainActor static func main() throws {
         var answer: [String: Any] = [:]
         switch CommandLine.arguments[1] {
         case "prepare":
             let wait = TimeInterval(Paths.env["TEST_WAIT"] ?? "60")!
-            let launch = Vault.prepare(wait: wait) { _ in }
-            answer = ["failure": launch.failure ?? "", "usable": launch.usable]
+            let launch = Vault.prepare(wait: wait) { line in
+                guard let at = Paths.env["TEST_AT"], line.hasPrefix(at) else { return }
+                interrupt(Paths.env["TEST_DO"]!)
+            }
+            answer = ["failure": launch.failure ?? "", "usable": launch.usable,
+                      "notice": launch.notice ?? ""]
         case "database":
             answer = ["path": Paths.database.path]
         case "forget-key":
@@ -144,7 +168,7 @@ class Vault(unittest.TestCase):
         subprocess.run(
             ["swiftc", "-swift-version", "5", "-suppress-warnings", "-o", cls.tool, *extra]
             + [os.path.join(SOURCES, n)
-               for n in ("Vault.swift", "KeychainItem.swift", "Child.swift", "Indexer.swift")],
+               for n in ("Vault.swift", "VaultMove.swift", "KeychainItem.swift", "Child.swift", "Indexer.swift")],
             check=True)
 
     def setUp(self):
@@ -173,8 +197,17 @@ class Vault(unittest.TestCase):
         self.assertEqual(process.returncode, 0)
         return json.loads(out)
 
-    def do(self, *arguments, **env):
-        return self.finish(self.start(*arguments, **env))
+    def do(self, *arguments, notice=False, **env):
+        """`notice`: the test looks at it. No other launch may have one."""
+        answer = self.finish(self.start(*arguments, **env))
+        if arguments[0] == "prepare" and not notice:
+            self.assertEqual(answer.pop("notice"), "")
+        return answer
+
+    def kill_at(self, step):
+        process = self.start("prepare", TEST_AT=step, TEST_DO="kill")
+        process.communicate(timeout=60)
+        self.assertEqual(process.returncode, -9, step)
 
     def quit(self):
         """What the app does at quit. Every launch starts with it detached."""
@@ -211,13 +244,16 @@ class Vault(unittest.TestCase):
         subprocess.run(["/usr/bin/python3", INDEX, "--db", self.plain, "init"],
                        check=True, stdout=subprocess.DEVNULL)
         with sqlite3.connect(self.plain) as db:
-            names = [r[1] for r in db.execute("PRAGMA table_info(record)")
-                     if r[3] and r[4] is None and not r[5]]
-            for n in range(records):
-                db.execute("INSERT INTO record (%s) VALUES (%s)" % (
-                    ",".join(names), ",".join("?" * len(names))),
-                    ["invented-%d" % n] * len(names))
+            self.insert(db, 0, records)
         db.close()
+
+    def insert(self, db, first, count):
+        names = [r[1] for r in db.execute("PRAGMA table_info(record)")
+                 if r[3] and r[4] is None and not r[5]]
+        for n in range(first, first + count):
+            db.execute("INSERT INTO record (%s) VALUES (%s)" % (
+                ",".join(names), ",".join("?" * len(names))),
+                ["invented-%d" % n] * len(names))
 
     def assert_nothing_made(self, answer, said):
         self.assertFalse(answer["usable"])
@@ -349,40 +385,289 @@ class Vault(unittest.TestCase):
         self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
         self.assertEqual(self.records(self.inside), 0)
 
-    # An index from before the vault stays where it is, byte for byte.
+    # An index from before the vault moves into it.
 
-    def assert_plain_is_left_alone(self, image):
-        with open(self.plain, "rb") as f:
-            before = f.read()
-        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
-        with open(self.plain, "rb") as f:
-            self.assertEqual(f.read(), before)
-        self.assertEqual(self.records(self.plain), 3)
-        self.assertFalse(os.path.exists(self.inside))
-        self.assertEqual(os.path.exists(self.image), image)
+    DONE = {"failure": "", "notice": "", "usable": True}
+    #: What the move says before each of its steps, up to the delete.
+    STEPS = ("preparing", "creating the encrypted", "moving", "checking the copy",
+             "putting", "deleting")
 
-    def test_an_old_plaintext_index_stays_without_a_vault(self):
+    def assert_moved(self, records, answer=None):
+        self.assertEqual(answer or self.do("prepare", notice=True), self.DONE)
+        self.assertEqual(self.do("database")["path"], self.inside)
+        self.assertEqual(self.records(self.inside), records)
+        self.assert_no_plaintext()
+        self.quit()
+        self.assert_no_plaintext()
+        self.assertTrue(self.do("prepare")["usable"])
+        self.assertEqual(self.records(self.inside), records)
+
+    def assert_no_plaintext(self):
+        """No file outside the image holds a row, under whatever name."""
+        for folder, names, files in os.walk(self.support):
+            names[:] = [n for n in names if not n.endswith(".sparsebundle")
+                        and not os.path.ismount(os.path.join(folder, n))]
+            for name in files:
+                with open(os.path.join(folder, name), "rb") as f:
+                    self.assertNotIn(b"invented-", f.read(), name)
+        for name in os.listdir(self.support):
+            self.assertNotIn(name, ("index.moving", "index.creating"))
+            self.assertFalse(name.startswith("lab-index.db") and name != "lab-index.db.lock", name)
+
+    def assert_still_plain(self, answer, said, records=3):
+        self.assertEqual((answer["failure"], answer["usable"]), ("", True))
+        self.assertIn(said, answer["notice"])
+        self.assertIn(self.plain, answer["notice"])
+        self.assertEqual(self.do("database")["path"], self.plain)
+        self.assertEqual(self.records(self.plain), records)
+        self.assertFalse(os.path.exists(self.inside + ".incoming"))
+
+    def test_an_old_index_moves_in(self):
         self.make_plain(3)
-        self.assert_plain_is_left_alone(image=False)
-        self.assertEqual(self.do("key")["key"], "")
+        self.assert_moved(3)
 
-    def test_an_old_plaintext_index_stays_with_a_key(self):
+    def test_an_old_index_moves_in_with_the_key_that_exists(self):
         self.make_plain(3)
         self.do("add", "an older key")
-        self.assert_plain_is_left_alone(image=False)
+        self.assert_moved(3)
         self.assertEqual(self.do("key")["key"], "an older key")
 
-    def test_an_old_plaintext_index_stays_beside_an_empty_vault(self):
+    def leave_a_log(self, rows):
+        """Add rows that are only in the -wal, as a writer that was killed does."""
+        db = sqlite3.connect(self.plain)
+        db.execute("PRAGMA wal_autocheckpoint = 0")
+        self.insert(db, 3, rows)
+        db.commit()
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copy(self.plain + suffix, self.at("kept" + suffix))
+        db.close()
+        for suffix in ("", "-wal", "-shm"):
+            os.rename(self.at("kept" + suffix), self.plain + suffix)
+
+    def test_rows_that_are_only_in_the_log_move_too(self):
+        self.make_plain(3)
+        self.leave_a_log(5)
+        self.assertGreater(os.path.getsize(self.plain + "-wal"), 0)
+        self.assert_moved(8)
+
+    def test_an_old_index_moves_into_a_vault_without_one(self):
         self.do("prepare")
         os.remove(self.inside)
-        self.quit()
+        # A log without its database must not be played into the new one.
         self.make_plain(3)
-        for marker in (False, True):
-            with self.subTest(marker=marker):
-                if marker:
+        self.leave_a_log(5)
+        shutil.move(self.plain + "-wal", self.inside + "-wal")
+        os.remove(self.plain + "-shm")
+        self.quit()
+        self.assert_moved(3)
+
+    def test_an_old_index_takes_the_place_of_an_empty_or_half_one(self):
+        for half in (False, True):
+            with self.subTest(half=half):
+                self.do("prepare")
+                if half:
+                    for suffix in ("", "-wal", "-shm"):
+                        if os.path.exists(self.inside + suffix):
+                            os.remove(self.inside + suffix)
+                    open(self.inside, "w").close()
                     open(self.at("support/index.creating"), "w").close()
-                self.assert_plain_is_left_alone(image=True)
                 self.quit()
+                self.make_plain(3)
+                self.assert_moved(3)
+                self.quit()
+                self.do("erase")
+
+    def test_a_second_index_is_kept_beside_the_one_in_the_vault(self):
+        self.make_plain(3)
+        self.do("prepare")
+        self.quit()
+        self.make_plain(5)
+        self.assert_moved(3)
+        kept = [n for n in os.listdir(self.mount) if ".old-" in n]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(self.records(os.path.join(self.mount, kept[0])), 5)
+        subprocess.run(["/usr/bin/python3", INDEX, "--db", self.inside, "purge", "--yes"],
+                       check=True, stdout=subprocess.DEVNULL, env=self.env)
+        self.assertEqual([n for n in os.listdir(self.mount) if "lab-index" in n], [])
+
+    def crash_loses_nothing(self, step, detached):
+        self.make_plain(3)
+        self.kill_at(step)
+        last = step == "deleting"
+        if detached:
+            self.quit()
+            # A vault that then does not open: only after the last step is the
+            # plain file no longer the index.
+            answer = self.do("prepare", notice=True, **self.hdiutil("exit 1"))
+            if last:
+                self.assertFalse(answer["usable"])
+            else:
+                self.assert_still_plain(answer, "hdiutil")
+        if not (detached and last):
+            self.assertEqual(self.records(self.do("database")["path"]), 3)
+        self.assert_moved(3)
+        self.assertEqual([n for n in os.listdir(self.mount)
+                          if ".old-" in n or "incoming" in n], [])
+
+    # One test for each, so that they run at the same time.
+    for _step in STEPS:
+        for _detached in (False, True):
+            locals()["test_a_crash_before_%s%s" % (
+                _step.replace(" ", "_"), "_and_a_vault_that_does_not_open" * _detached)] = (
+                lambda self, step=_step, detached=_detached:
+                self.crash_loses_nothing(step, detached))
+
+    def test_a_crash_between_the_name_and_the_record_of_it(self):
+        self.make_plain(3)
+        self.kill_at("deleting")
+        record = self.at("support/index.moving")
+        with open(record) as f:
+            words = f.read().split()
+        self.assertEqual(words[0], "done")
+        with open(record, "w") as f:
+            f.write(" ".join(["copied"] + words[1:]))
+        self.assert_moved(3)
+        self.assertFalse([n for n in os.listdir(self.mount) if ".old-" in n])
+
+    def test_an_old_index_that_changed_after_the_copy_is_not_just_deleted(self):
+        self.make_plain(3)
+        self.kill_at("deleting")
+        with sqlite3.connect(self.plain) as db:
+            self.insert(db, 3, 1)
+        db.close()
+        self.assert_moved(3)
+        kept = [n for n in os.listdir(self.mount) if ".old-" in n]
+        self.assertEqual([self.records(os.path.join(self.mount, n)) for n in kept], [4])
+
+    def test_a_quit_during_the_move_cannot_detach_the_vault(self):
+        self.make_plain(3)
+        self.assert_moved(3, self.do("prepare", notice=True, TEST_AT="checking the copy",
+                                     TEST_DO="unmount"))
+
+    def test_an_index_that_is_deleted_during_the_move_stays_deleted(self):
+        self.make_plain(3)
+        answer = self.do("prepare", TEST_AT="checking the copy", TEST_DO="forget")
+        self.assertFalse(answer["usable"])
+        self.assertFalse(os.path.exists(self.inside))
+        self.assertFalse(os.path.exists(self.inside + ".incoming"))
+
+    def test_an_index_in_use_does_not_move_yet(self):
+        self.make_plain(3)
+        db = sqlite3.connect(self.plain)
+        db.execute("SELECT COUNT(*) FROM record").fetchone()
+        self.assert_still_plain(self.do("prepare", notice=True), "another program uses")
+        db.close()
+        with open(self.plain + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_still_plain(self.do("prepare", notice=True), "indexing run")
+        self.assertFalse(os.path.lexists(self.image))
+        self.assert_moved(3)
+
+    def test_nobody_writes_to_the_old_index_during_the_move(self):
+        self.make_plain(3)
+        self.assert_moved(3, self.do("prepare", notice=True, TEST_AT="putting",
+                                     TEST_DO="write"))
+        with open(self.at("support/write-said")) as f:
+            self.assertIn("locked", f.read())
+
+    def test_a_vault_that_cannot_be_made_leaves_the_old_index_in_use(self):
+        self.make_plain(3)
+        self.assert_still_plain(self.do("prepare", notice=True, **self.hdiutil("exit 1")),
+                                "hdiutil create failed")
+        self.do("add", "an older key")
+        self.assert_still_plain(self.do("prepare", notice=True, TEST_LOCKED="1"),
+                                "cannot read the vault key")
+        self.assertFalse(os.path.lexists(self.image))
+        open(self.mount, "w").close()
+        self.assert_still_plain(self.do("prepare", notice=True), "mnt")
+        # Now there is an image, and it still does not mount.
+        self.assertTrue(os.path.isdir(self.image))
+        self.assert_still_plain(self.do("prepare", notice=True), "mnt")
+        os.remove(self.mount)
+        self.assert_moved(3)
+
+    def test_a_damaged_old_index_stays(self):
+        self.make_plain(400)
+        with sqlite3.connect(self.plain) as db:
+            root, size = db.execute("SELECT rootpage, (SELECT page_size FROM pragma_page_size)"
+                                    " FROM sqlite_master WHERE name = 'record_tool'").fetchone()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.close()
+        with open(self.plain, "r+b") as f:
+            f.seek((root - 1) * size + 8)
+            f.write(b"\xff" * 64)
+        answer = self.do("prepare", notice=True)
+        self.assertTrue(answer["usable"])
+        self.assertIn("damaged", answer["notice"])
+        self.assertTrue(os.path.exists(self.plain))
+        self.assertFalse(os.path.exists(self.inside))
+
+    def test_an_index_that_does_not_fit_stays(self):
+        self.make_plain(3)
+        self.do("add", "an older key")
+        subprocess.run(["/usr/bin/hdiutil", "create", "-size", "20m", "-type", "SPARSEBUNDLE",
+                        "-fs", "APFS", "-encryption", "AES-256", "-stdinpass", self.image],
+                       input=b"an older key", check=True, capture_output=True)
+        with sqlite3.connect(self.plain) as db:
+            db.execute("CREATE TABLE big (b)")
+            db.execute("INSERT INTO big VALUES (randomblob(40000000))")
+        db.close()
+        self.assert_still_plain(self.do("prepare", notice=True), "No space left")
+        self.assertFalse([n for n in os.listdir(self.mount) if "lab-index" in n])
+
+    def test_a_disk_without_space_stops_the_move_before_it_starts(self):
+        small = self.at("small.dmg")
+        subprocess.run(["/usr/bin/hdiutil", "create", "-size", "60m", "-fs", "APFS", small],
+                       check=True, capture_output=True)
+        os.chmod(self.support, 0o700)
+        subprocess.run(["/usr/bin/hdiutil", "attach", small, "-nobrowse", "-mountpoint",
+                        self.support], check=True, capture_output=True)
+        try:
+            self.make_plain(3)
+            self.assert_still_plain(self.do("prepare", notice=True), "free disk space")
+            self.assertFalse(os.path.lexists(self.image))
+        finally:
+            subprocess.run(["/usr/bin/hdiutil", "detach", self.support], check=True,
+                           capture_output=True)
+
+    def test_a_link_does_not_move(self):
+        self.make_plain(3)
+        real = self.at("elsewhere.db")
+        os.rename(self.plain, real)
+        os.symlink(real, self.plain)
+        self.assert_still_plain(self.do("prepare", notice=True), "is a link")
+        os.remove(self.plain)
+        os.link(real, self.plain)
+        self.assert_still_plain(self.do("prepare", notice=True), "second name")
+        os.remove(real)
+        self.assert_moved(3)
+
+    def test_an_old_index_that_cannot_be_deleted_is_not_used_again(self):
+        self.make_plain(3)
+        # The immutable flag also stops the move itself, so it comes late.
+        answer = self.do("prepare", notice=True, TEST_AT="deleting", TEST_DO="immutable")
+        self.addCleanup(lambda: os.path.lexists(self.plain) and os.chflags(self.plain, 0))
+        self.assertTrue(answer["usable"])
+        self.assertIn("cannot delete", answer["notice"])
+        self.assertEqual(self.do("database")["path"], self.inside)
+        self.quit()
+        self.assertEqual(self.do("database")["path"], self.inside)
+        os.chflags(self.plain, 0)
+
+    def test_a_log_without_its_database_is_deleted(self):
+        self.make_plain(3)
+        self.do("prepare")
+        for suffix in ("-wal", "-shm"):
+            with open(self.plain + suffix, "w") as f:
+                f.write("invented-0")
+        self.assert_moved(3)
+
+    def test_two_copies_move_one_index(self):
+        self.make_plain(3)
+        for copy in [self.start("prepare") for _ in range(3)]:
+            self.assertEqual(self.finish(copy), self.DONE)
+        self.assert_moved(3)
+        self.assertFalse([n for n in os.listdir(self.mount) if ".old-" in n])
 
     # A link in the place of the plaintext index.
 
@@ -425,7 +710,7 @@ class Vault(unittest.TestCase):
                            % (self.at("inits"), INDEX))
         copies = [self.start("prepare", TEST_SCRIPT=slow) for _ in range(3)]
         for copy in copies:
-            self.assertEqual(self.finish(copy), {"failure": "", "usable": True})
+            self.assertEqual(self.finish(copy), self.DONE)
         with open(self.at("inits")) as f:
             self.assertEqual(f.read(), "init\n")
 
@@ -465,7 +750,7 @@ class Vault(unittest.TestCase):
         self.assert_nothing_is_indexed_into(
             self.do("prepare", **self.hdiutil("sleep 300")), "attach did not finish")
         self.assertTrue(self.do("prepare")["usable"])
-        self.assertEqual(self.records(self.inside), 0)
+        self.assertEqual(self.records(self.inside), 3)
 
     def test_a_lot_of_output_does_not_hang(self):
         loud = self.hdiutil("exec 0<&-; head -c 300000 /dev/zero | tr '\\0' x >&2; exit 1")

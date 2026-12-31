@@ -161,6 +161,11 @@ to anyone, and after any test run on real data.
    the Keychain. Both readers see an ordinary SQLite file on a mounted volume,
    so neither `index.py` nor `vec` changed at all.
 
+   An index from before the app is moved into the image when the app opens, and
+   the plain file is deleted once the copy is checked. ⚠️ **Until the app has
+   opened once, that index is not encrypted**, and a backup made before then
+   keeps a plain copy.
+
    **The reasoning below was right about SQLCipher and wrong about the
    conclusion.** SQLCipher is genuinely unreachable: Python's stdlib `sqlite3`
    cannot open one, and giving it one means a compiled extension. A disk image

@@ -519,13 +519,36 @@ mail **without** bodies. The window says the list is a guess.
 ## The vault at launch
 
 `Vault.prepare` runs before anything that reads the index, one copy of the app
-at a time (`vault.lock`). It mounts the image, or makes one on a Mac that has no
-index. `tests/test-app-vault.py` covers it with real images
-and a keychain file in a temporary folder.
+at a time (`vault.lock`). It mounts the image, moves an index from before the
+vault into it, or makes an empty one on a Mac that has no index.
+`tests/test-app-vault.py` covers it with real images and a keychain file in a
+temporary folder.
 
-- 🛑 **A plaintext index is left alone.** Nothing moves it into the vault. It
-  stays in use when there is no image, and the Storage pane says that it is not
-  encrypted. When there is an image that does not mount, nothing is indexed.
+**The move** (`Sources/VaultMove.swift`), in order:
+
+1. Take the ingest lock. Leave WAL mode, which puts the whole log into the one
+   file and is refused while another program has it open. Lock the database.
+2. Write `index.moving`. Check the free disk space. Make and mount the image.
+3. Copy the file into the vault as `lab-index.db.incoming`.
+4. Check the copy: every byte, `integrity_check`, the rows of every table.
+5. Give it its real name, flush it to the disk, and record that it is done.
+6. Delete the plain file, then `index.moving`.
+
+- 🛑 **A failure before step 5 leaves the plain index in use.** The window says
+  why and that it is not encrypted, and the next launch tries again. While
+  `index.moving` says that the plain file is still the index, it is used even
+  when the image does not mount. In every other case an image that does not
+  mount means that nothing is indexed.
+- **The next launch continues.** A copy that was not finished is deleted and made
+  again. When only the delete was left, and the plain file did not change since,
+  only the delete is done.
+- 🛑 **The vault has an index already: that one stays in use.** The other moves in
+  beside it as `lab-index.db.old-<time>`. `apple-index forget` and `purge` delete
+  both. An EMPTY index in the vault is replaced.
+- 🛑 **The move holds the volume open**, so a quit cannot detach it half way. The
+  same path would then be an ordinary folder, and the copy one more plain file.
+- ⚠️ **A link is not moved.** Deleting a link leaves the file it points to.
+- ⚠️ **A backup keeps the plain copies it already has.**
 - 🛑 **A new index is made inside the vault, never in plain text.** When
   the vault cannot be made, there is no index, and nothing is indexed. The
   window says why, and the next launch tries again.

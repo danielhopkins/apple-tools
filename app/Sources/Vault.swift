@@ -59,8 +59,12 @@ final class Vault: ObservableObject {
     /// nothing is. The plaintext path would send the next ingest into an old
     /// plaintext index, outside the encryption, as soon as a mount failed or
     /// somebody detached the volume.
+    ///
+    /// ⚠️ Except while a move into the vault is not finished. The plain file is
+    /// then the only index, and `index.moving` says so.
     nonisolated static var database: URL {
         if FileManager.default.fileExists(atPath: databaseInVault.path) { return databaseInVault }
+        if plainIsStillTheIndex() { return Paths.plainDatabase }
         let noImage = (try? isAbsent(image)) ?? false
         return noImage || mountedNow() ? Paths.plainDatabase : databaseInVault
     }
@@ -254,7 +258,8 @@ final class Vault: ObservableObject {
             Thread.sleep(forTimeInterval: 0.5)
         }
         let plain = Paths.plainDatabase.path
-        for path in [image.path, unfinished.path, plain, plain + "-wal", plain + "-shm"]
+        for path in [image.path, unfinished.path, moving.path,
+                     plain, plain + "-wal", plain + "-shm", plain + "-journal"]
         where try !isAbsent(URL(fileURLWithPath: path)) {
             try FileManager.default.removeItem(atPath: path)
         }
@@ -268,31 +273,57 @@ extension Vault {
         /// Why there is no index to use, for the window. 🛑 Nothing may be
         /// indexed while this is set, and nothing may be put in its place.
         var failure: String?
+        /// There is an index to use, and an unencrypted one is still there.
+        var notice: String?
         var usable: Bool { failure == nil }
     }
 
-    /// Everything the launch does to the vault: mount it, or make it on a Mac
-    /// that has no index.
+    /// Everything the launch does to the vault: mount it, move an index from
+    /// before the vault into it, or make it on a Mac that has no index.
     ///
-    /// 🛑 A PLAINTEXT INDEX IS LEFT ALONE. It is from before the vault or from a
-    /// terminal, and it stays in use when there is no vault it could be an old
-    /// copy of. Moving it in ends with deleting a file
-    /// full of the user's mail, so it is not something a launch does by itself.
+    /// ⚠️ A MOVE THAT FAILS IS NOT A FAILED LAUNCH. The plain index stays in
+    /// use, the window says why, and the next launch tries again.
     nonisolated static func prepare(wait: TimeInterval = 120,
                                     log: @escaping (String) -> Void) -> Launch {
+        var notice: String?
         do {
             try whileLocked(wait: wait, log: log) {
-                if try !isAbsent(image), !mountedNow() { try mount() }
+                notice = try openAndMove(log: log)
                 do { try createIndexIfNeeded(log: log) } catch {
                     throw Failure("cannot create the index: \(error). The next launch tries again.")
                 }
                 try checkThereIsAnIndex()
             }
-            return Launch(failure: nil)
+            return Launch(failure: nil, notice: notice)
         } catch {
             return Launch(failure: "\(error)".hasSuffix(".") ? "\(error)" : "\(error).")
         }
     }
+
+    /// Mount the image if there is one, and move an old index in. Returns why
+    /// that index is still outside, and throws when nothing may be used.
+    nonisolated private static func openAndMove(log: (String) -> Void) throws -> String? {
+        do {
+            if try !isAbsent(image), !mountedNow() {
+                do { try mount() } catch {
+                    guard plainIsStillTheIndex() else { throw NotOpen(reason: error) }
+                    throw error
+                }
+            }
+            try moveOldIndex(log: log)
+            return nil
+        } catch let failure as NotOpen {
+            throw failure.reason
+        } catch {
+            guard try !isAbsent(Paths.plainDatabase) else { throw error }
+            let reason = "\(error)"
+            return "An index that is NOT encrypted is still at \(Paths.plainDatabase.path). "
+                + "It could not move into the vault: \(reason)"
+                + (reason.hasSuffix(".") ? "" : ".") + " The next launch tries again."
+        }
+    }
+
+    private struct NotOpen: Error { let reason: Error }
 
     /// 🛑 ONE COPY OF THE APP AT A TIME. Two copies at once both found no index
     /// and both made one. Everything `prepare` looks at, it looks at after it
@@ -359,13 +390,11 @@ extension Vault {
     /// unreadable. The delete also turned automatic indexing off, so nothing is
     /// read until the user asks, and then there is an index to read into.
     nonisolated private static func createIndexIfNeeded(log: (String) -> Void) throws {
+        // An old index that could not move is still the index.
+        guard try isAbsent(Paths.plainDatabase) else { return }
         let noImage = try isAbsent(image)
-        let noPlain = try isAbsent(Paths.plainDatabase)
-        if noImage {
-            guard noPlain else { return }
-        } else {
+        if !noImage {
             guard mountedNow(), try !isAbsent(unfinished) else { return }
-            if try isAbsent(databaseInVault), !noPlain { return }
         }
         guard let script = Paths.indexScript else {
             throw Failure("no index.py found")
