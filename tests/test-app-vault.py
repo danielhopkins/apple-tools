@@ -39,6 +39,7 @@ enum Paths {
     static let indexSources = ["notes", "mail"]
     static let hdiutil = URL(fileURLWithPath: env["TEST_HDIUTIL"] ?? "/usr/bin/hdiutil")
     static let hdiutilTimeout = TimeInterval(env["TEST_HDIUTIL_TIMEOUT"] ?? "60")!
+    static let unmountTimeout = TimeInterval(env["TEST_UNMOUNT_TIMEOUT"] ?? "20")!
     static let indexScript: URL? = URL(fileURLWithPath: env["TEST_SCRIPT"]!)
     static let python = URL(fileURLWithPath: "/usr/bin/python3")
     static let initTimeout = TimeInterval(env["TEST_INIT_TIMEOUT"] ?? "60")!
@@ -1013,6 +1014,15 @@ class Vault(unittest.TestCase):
             self.do("prepare", **self.hdiutil("sleep 300")), "attach did not finish")
         self.assertTrue(self.do("prepare")["usable"])
         self.assertEqual(self.records(self.inside), 3)
+
+    def test_a_detach_that_hangs_does_not_hold_the_quit(self):
+        self.do("prepare")
+        hangs = dict(self.hdiutil("sleep 300"), TEST_HDIUTIL_TIMEOUT="60",
+                     TEST_UNMOUNT_TIMEOUT="1")
+        started = time.time()
+        self.do("unmount", **hangs)
+        self.assertLess(time.time() - started, 20)
+        self.assertTrue(os.path.ismount(self.mount))
 
     def test_a_lot_of_output_does_not_hang(self):
         loud = self.hdiutil("exec 0<&-; head -c 300000 /dev/zero | tr '\\0' x >&2; exit 1")

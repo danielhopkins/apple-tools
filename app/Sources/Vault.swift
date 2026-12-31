@@ -242,7 +242,8 @@ final class Vault: ObservableObject {
     nonisolated static func unmount() {
         // ⚠️ Best effort. A busy volume refuses, and forcing it while an ingest
         // is writing would corrupt the index.
-        try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil)
+        try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil,
+                     timeout: Paths.unmountTimeout)
     }
 
     /// Delete the index, the image and the key. Call it when no ingest runs.
