@@ -8,10 +8,10 @@ macOS builds a graph of people, places and organizations in
 is the first public map of it; docs/prior-art.md holds what we learned about
 the format.
 
-This file opens every database READ-ONLY and changes nothing. It is not a
-source for apple-index. It exists so anyone can compare Apple's guesses with
-their own Contacts, and so a macOS update that changes the store is one command
-to see.
+This file opens every database READ-ONLY and changes nothing, the apple-index
+database included. It is not a source for apple-index. It exists so anyone can
+compare Apple's guesses with their own Contacts, and so a macOS update that
+changes the store is one command to see.
 
 Usage
 -----
@@ -25,6 +25,10 @@ Usage
 prints counts of it. They stay in the terminal. 🛑 Never paste their output
 anywhere that leaves the machine, this repo included. `check` prints only the
 store's shape.
+
+`people` and `compare` also read the people report that apple-index stored
+last. They never compute one. Without a stored report the apple-index columns
+stay empty; `apple-index people --ensure` makes one.
 
 What the store holds (measured on macOS 27.3)
 ---------------------------------------------
@@ -57,14 +61,22 @@ import argparse
 import json
 import os
 import sqlite3
-import subprocess
 import sys
+import time
 from collections import Counter, defaultdict
 
 STORE = os.path.expanduser("~/Library/IntelligencePlatform")
 GRAPH = os.path.join(STORE, "graph.db")
 ONTOLOGY = os.path.join(STORE, "ontology.db")
 TAGGING = os.path.join(STORE, "Artifacts/entityTagging/entityTagging.db")
+
+# Where apple-index keeps its database: the same order as DEFAULT_DB in
+# lab/index.py. The app's encrypted image, when mounted, wins.
+SUPPORT = os.path.expanduser("~/Library/Application Support/apple-tools")
+INDEX_CANDIDATES = [os.path.join(SUPPORT, "mnt", "lab-index.db"),
+                    os.path.join(SUPPORT, "lab-index.db")]
+INDEX_IMAGE = os.path.join(SUPPORT, "index.sparsebundle")
+PEOPLE_MAX_AGE = 24 * 3600      # apple-index's own limit for a stored report
 
 # bit -> (name, the PS102 identifier prefix that carries it)
 SOURCE_BITS = {
@@ -87,6 +99,8 @@ EXPECTED = {
                      "relationshipPredicate", "object", "sources", "confidence",
                      "sourceDuplicates", "timestamp"],
     "entity_tagging": ["mdid"] + TAGS + ["eventid"],
+    "class": ["id", "label"],
+    "predicate": ["id", "label", "maxCount"],
     "classes": 181,
     "predicates": 278,
 }
@@ -167,16 +181,17 @@ def load_people(g):
 def load_relations(g, me):
     """Contacts relations in the graph, as seen from the current user.
 
-    PS598 ("has association") edges come only from Contacts (source bit 1 on
-    every row measured). Each edge is a relationshipId with a
-    nm_personIdentifier (md:<subject>) and a nm_unlocalizedRelationshipLabel.
+    PS598 ("has association") can come from more sources than Contacts, so only
+    rows with the Contacts source bit are read here. Each edge is a
+    relationshipId with a nm_personIdentifier (md:<subject>) and a
+    nm_unlocalizedRelationshipLabel.
     `mine` are the labels on the user's own card; `theirs` are labels on
     other cards that name the user.
     """
     edges = defaultdict(dict)
     for subject, rid, field, value in g.execute(
             "SELECT subject, relationshipId, relationshipPredicate, object "
-            "FROM stable_graph WHERE predicate='PS598'"):
+            "FROM stable_graph WHERE predicate='PS598' AND sources & 1"):
         e = edges[(subject, rid)]
         e["subject"] = subject
         if field == "nm_personIdentifier" and value.startswith("md:"):
@@ -206,13 +221,45 @@ def load_tags(path):
 
 
 def load_ours():
-    """The apple-index people directory, keyed by Contacts id. Optional."""
-    try:
-        out = subprocess.run(["apple-index", "people"], capture_output=True,
-                             text=True, timeout=120, check=True).stdout
-        report = json.loads(out)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    """The people report apple-index stored last, keyed by Contacts id.
+
+    Optional, and read with mode=ro. Running `apple-index people` instead would
+    write: it applies its schema and stores a new report when the old one is
+    stale. So this says what is missing or old, and names the command.
+    """
+    def note(text):
+        print(f"note: {text}", file=sys.stderr)
+
+    path = os.environ.get("APPLE_INDEX_DB")
+    path = os.path.expanduser(path) if path else next(
+        (c for c in INDEX_CANDIDATES if os.path.exists(c)), None)
+    if path is None or not os.path.exists(path):
+        if path is None and os.path.exists(INDEX_IMAGE):
+            note("the apple-index database is locked; open AppleTools, then try "
+                 "again. Its columns are empty.")
+        else:
+            note("no apple-index database, so its columns are empty.")
         return None
+    row = None
+    try:
+        con = connect(path)
+        # An index older than the people report has no such table.
+        if columns(con, "people_cache"):
+            row = con.execute("SELECT computed_at, payload FROM people_cache "
+                              "WHERE one = 1").fetchone()
+        report = json.loads(row[1]) if row else None
+    except (sqlite3.Error, ValueError) as e:
+        note(f"cannot read the stored apple-index people report ({e}). "
+             "Its columns are empty.")
+        return None
+    if report is None:
+        note("apple-index has no stored people report, so its columns are "
+             "empty. Run `apple-index people --ensure` to make one.")
+        return None
+    age = time.time() - row[0]
+    if age > PEOPLE_MAX_AGE:
+        note(f"the stored apple-index people report is {age / 86400:.1f} days "
+             "old. Run `apple-index people --ensure` to make a new one.")
     ours = {}
     for p in report.get("directory", []) + report.get("people", []):
         pid = p.get("id") or ""
@@ -451,23 +498,29 @@ def cmd_check(_args):
     g, o = connect(GRAPH), connect(ONTOLOGY)
     t = connect(TAGGING)
     changes = []
-    if columns(g, "stable_graph") != EXPECTED["stable_graph"]:
-        changes.append(f"stable_graph columns: {columns(g, 'stable_graph')}")
-    if columns(t, "entity_tagging") != EXPECTED["entity_tagging"]:
-        changes.append(f"entity_tagging columns: {columns(t, 'entity_tagging')}")
-    nc = o.execute("SELECT count(*) FROM class").fetchone()[0]
-    npred = o.execute("SELECT count(*) FROM predicate").fetchone()[0]
-    if nc != EXPECTED["classes"]:
-        changes.append(f"classes: {nc}, expected {EXPECTED['classes']}")
-    if npred != EXPECTED["predicates"]:
-        changes.append(f"predicates: {npred}, expected {EXPECTED['predicates']}")
-    known = {bit for bit in SOURCE_BITS}
-    seen = 0
-    for (mask,) in g.execute("SELECT DISTINCT sources FROM stable_graph"):
-        seen |= mask
-    unknown = [b for b in range(64) if seen & (1 << b) and (1 << b) not in known]
-    if unknown:
-        changes.append(f"source bits not in SOURCE_BITS: {[1 << b for b in unknown]}")
+    # The columns first: a query that names a missing one raises, and that must
+    # read as a change and not as an unreadable store.
+    found = {}
+    for con, table in ((g, "stable_graph"), (t, "entity_tagging"),
+                       (o, "class"), (o, "predicate")):
+        found[table] = columns(con, table)
+        if not found[table]:
+            changes.append(f"{table}: no such table")
+        elif found[table] != EXPECTED[table]:
+            changes.append(f"{table} columns: {found[table]}")
+    for table, key in (("class", "classes"), ("predicate", "predicates")):
+        if found[table]:
+            n = o.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            if n != EXPECTED[key]:
+                changes.append(f"{key}: {n}, expected {EXPECTED[key]}")
+    if "sources" in found["stable_graph"]:
+        seen = 0
+        for (mask,) in g.execute("SELECT DISTINCT sources FROM stable_graph"):
+            seen |= mask or 0
+        unknown = [1 << b for b in range(64)
+                   if seen & (1 << b) and (1 << b) not in SOURCE_BITS]
+        if unknown:
+            changes.append(f"source bits not in SOURCE_BITS: {unknown}")
     if not changes:
         print("unchanged: the store matches what util/intelligence-graph expects")
         return 1
@@ -498,8 +551,8 @@ def main():
                 "compare": cmd_compare, "check": cmd_check}[args.cmd](args)
     except (FileNotFoundError, sqlite3.Error) as e:
         print(f"cannot read the store: {e}", file=sys.stderr)
-        print("Full Disk Access for this terminal is the usual cause: run `apple status`.",
-              file=sys.stderr)
+        print("Full Disk Access for this terminal is the usual cause: run `apple status`. "
+              "After a macOS update, run `check` too.", file=sys.stderr)
         return 2
 
 

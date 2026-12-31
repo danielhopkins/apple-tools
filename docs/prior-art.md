@@ -1639,8 +1639,6 @@ comparisons from a real store are personal data and stay out of this repo.
   `PS33` name, `PS102` "same as", `PS598` "has association".
 - **`Artifacts/entityTagging/entityTagging.db`** is one row per person with 17
   relationship scores (`mother` … `unknown`). `mdid` is the graph's `subject`.
-  `myself` ≥ 0.5 marks the user, the same answer `apple-index people` needs six
-  rules for.
 - **`sources` is a bitmask, inferred, not documented.** Each bit appears on
   exactly one kind of `PS102` identifier: `1` cnContact, `2` inPerson (App
   Intents), `32` phPerson (a Photos face cluster), `256` ekEvent, `2048` sgEvent
@@ -1650,36 +1648,48 @@ comparisons from a real store are personal data and stay out of this repo.
 
 ### Where its people come from
 
-- 🛑 **No source bit stands for Mail or Messages.** People come from Contacts,
-  Photos face clusters, calendar attendees and the other sources above, so the
-  graph does not replace `apple-index people`, which reads mail.
-- **A person can have no name**: an unnamed face cluster is still a person row.
-- **The graph does not search content.** `embeddings` is used to match records,
-  not to retrieve them. `apple-index` and this store answer different questions
-  and do not compete.
+All of this is the article's account, not a measurement of ours.
 
-### What its relationships are worth
+- **The sources** are Contacts, Photos faces, Calendar titles and attendees,
+  Family Sharing, the Medical ID emergency contact, what Siri Suggestions finds
+  in Mail and Messages, people that apps donate through App Intents, and
+  installed apps.
+- **A person can have no name** in the store.
+- **Embedding models match records**: they are one of ten signals that decide
+  whether two records are the same person.
 
-- **A `PS598` relation is a copy of a Contacts relation** (source bit 1). The
-  graph adds nothing there; `apple contacts relations` already reads the same
-  facts with the names resolved.
-- 🛑 **The guesses are in `entityTagging`, and the gendered columns are not
-  guesses.** `mother = father = parent / 2`, `sister = brother = sibling / 2`
-  and `son = daughter = child / 2`. Apple computes three neutral scores and
-  halves them, so no gendered column can pass 0.5. `0.25` is a default, not
-  evidence.
-- **`coworker` means "attends calendar events with you"**, not a shared employer.
+### Where its relationships come from
+
+Also from the article:
+
+- **`PS598` mixes copies and guesses.** The article lists Contacts, Health,
+  Family Sharing, Screen Time and Photos as its sources, filled by copying, by
+  rules and by a model, and says only `confidence` separates what you typed from
+  what the Mac worked out.
+- **The family scores live apart, in `entityTagging.db`**, recomputed every day.
+  Two XGBoost classifiers ship with the ontology, `EntityTagging_Family` and
+  `EntityTagging_FamilyAndFriends`. Each reads 144 features: who the person is,
+  when and how you communicate, and the photos you both appear in.
+- **Only two of the 17 columns have a shipped model behind them.** The authors
+  could not trace what fills the other fifteen.
+- **`mother` and `father` roll up into `parent`**, `sister` and `brother` into
+  `sibling`, `son` and `daughter` into `child`; `partner` rolls up into nothing.
+- **The scores take a handful of values, and most people sit on one default**,
+  which is what the classifier writes when it has nothing to say.
+- **A retracted row moves to `expired_stable_graph`** and keeps its confidence
+  and sources. A score can outlive the row it came from.
 
 ### What we take from it
 
-- **A hint, not a source.** Apple's family tags are at most a prompt for "add a
-  relation to this card", and `myself` is a free cross-check on `people --me`.
-  None of it is good enough to write a relation on its own, and `apple-index`
-  should not ingest it.
-- **The format is private and versioned by Apple.** The article was written on
-  26.6.2; this is 27.3 and the schema matched. Run `util/intelligence-graph
-  check` after every macOS update: it exits 0 if the columns, the ontology size
-  or the set of source bits changed.
+- **`apple-index` does not ingest this store.** The format is private and
+  undocumented, and Apple can change it in any update.
+- **`check` watches the format.** The article was written on 26.6.2; this is
+  27.3 and the schema matched. Run `util/intelligence-graph check` after every
+  macOS update: it exits 0 if the columns, the ontology size or the set of
+  source bits changed.
+- **The script only reads.** `people` and `compare` take the apple-index columns
+  from the report `apple-index people` stored last, and say so when it is
+  missing or old.
 - 🛑 **`people` and `compare` print names, and `summary` prints counts of the
   user's own data.** They are terminal tools, like `apple-index people`; their
   output never leaves the machine.
