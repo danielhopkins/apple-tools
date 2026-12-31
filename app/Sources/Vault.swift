@@ -27,6 +27,7 @@
 // themselves to hold a key, which is the SQLCipher work above.
 
 import Foundation
+import os
 import Security
 
 @MainActor
@@ -212,6 +213,7 @@ final class Vault: ObservableObject {
     }
 
     nonisolated static func mount() throws {
+        guard !quitting.withLock({ $0 }) else { throw Failure("AppleTools is quitting") }
         guard let key = try Paths.vaultKey.read() else {
             // 🛑 "Delete the Index" deletes the plain file too, so it is no
             // advice while that one is there.
@@ -266,24 +268,49 @@ final class Vault: ObservableObject {
     /// ⚠️ A child needs a moment to end, up to five seconds if it ignores
     /// SIGTERM, so one try is not enough. NEVER `-force`: see `unmount`.
     ///
+    /// 🛑 UNDER `vault.lock`, because the launch can still be opening the vault.
+    /// `hdiutil attach` also outlives the app, and mounted the vault after a
+    /// quit that had found nothing to close.
+    ///
     /// ⚠️ THE MAIN THREAD WAITS HERE, so nothing in it may need the main actor.
-    /// The last try starts before `quitPatience` is over and ends at most
-    /// `quitUnmountTimeout` and `Child.run`'s ten seconds later.
+    /// The wait for the lock is part of `quitPatience`. The last try starts
+    /// before that is over and ends at most `quitUnmountTimeout` and
+    /// `Child.run`'s ten seconds later.
     @MainActor static func closeForQuit(_ indexer: Indexer) -> Bool {
         indexer.halt {}
+        quitting.withLock { $0 = true }
         let deadline = Date().addingTimeInterval(Paths.quitPatience)
+        var problem: String?
+        do {
+            try whileLocked(wait: Paths.quitPatience, log: { _ in }) { problem = closeVault(by: deadline) }
+        } catch is Busy {
+            problem = "the vault can be open at \(mountPoint.path), because AppleTools was "
+                + "still opening it or deleting it"
+        } catch {
+            // No lock to be had. The vault must close all the same.
+            problem = closeVault(by: deadline)
+        }
+        guard let problem else { return true }
+        writeLog("the app quit, and \(problem). Other programs of this user can read the "
+                 + "index until the vault closes. The next quit tries again.")
+        return false
+    }
+
+    /// Set once, by the quit. No `mount` starts after it.
+    nonisolated static let quitting = OSAllocatedUnfairLock(initialState: false)
+
+    /// Returns why the vault is not closed.
+    nonisolated private static func closeVault(by deadline: Date) -> String? {
         while mountedNow() {
             let said = unmount(timeout: Paths.quitUnmountTimeout)
             guard mountedNow() else { break }
             guard Date().addingTimeInterval(0.5) < deadline else {
-                writeLog("the app quit and the vault is still open at \(mountPoint.path), "
-                         + "because it did not close: \(said ?? "no error"). Other programs of this user can read "
-                         + "the index until it closes. The next quit tries again.")
-                return false
+                return "the vault is still open at \(mountPoint.path), because it did not "
+                    + "close: \(said ?? "no error")"
             }
             Thread.sleep(forTimeInterval: 0.5)
         }
-        return true
+        return nil
     }
 
     /// For what no window shows, or shows only until the next launch.
@@ -424,6 +451,11 @@ extension Vault {
                 + " Nothing is lost. The next launch tries again.")
     }
 
+    /// Somebody else had `vault.lock` for the whole wait.
+    private struct Busy: Error, CustomStringConvertible {
+        let description = "another copy of AppleTools is still opening the index"
+    }
+
     /// 🛑 ONE COPY OF THE APP AT A TIME. Two copies at once both found no index
     /// and both made one. Everything `prepare` looks at, it looks at after it
     /// has this lock.
@@ -444,7 +476,7 @@ extension Vault {
                 throw Failure("cannot lock \(path): " + String(cString: strerror(errno)))
             }
             guard Date() < deadline else {
-                throw Failure("another copy of AppleTools is still opening the index")
+                throw Busy()
             }
             if !told { log("waiting for another copy of AppleTools…"); told = true }
             Thread.sleep(forTimeInterval: 0.2)

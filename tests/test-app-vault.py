@@ -160,6 +160,16 @@ import Foundation
             Child.end(search)
             let closed = Vault.closeForQuit(indexer)
             answer = ["closed": closed, "seconds": Date().timeIntervalSince(started)]
+        case "quit-launch":
+            // The user quits while the launch attaches the image.
+            DispatchQueue.global().async { _ = Vault.prepare { _ in } }
+            let up = Paths.supportDirectory.appendingPathComponent("up").path
+            spin { FileManager.default.fileExists(atPath: up) }
+            let started = Date()
+            answer = ["closed": Vault.closeForQuit(Indexer()),
+                      "seconds": Date().timeIntervalSince(started)]
+            // A launch that gets the lock only now.
+            if Paths.env["TEST_LATE"] != nil { answer["late"] = Vault.prepare { _ in }.failure ?? "" }
         case "stop-nothing":
             Child.stop(Process(), SIGTERM)
             answer = ["alive": true]
@@ -1133,6 +1143,53 @@ class Vault(unittest.TestCase):
         self.assertFalse(answer["closed"])
         # One try: 1 second, 5 for SIGTERM, and SIGKILL.
         self.assertLess(answer["seconds"], 15)
+
+    def quit_at_attach(self, number, **env):
+        """Quit while the attach with this number runs. It takes two seconds more."""
+        fake = self.hdiutil(
+            "[ $1 = attach ] || exec /usr/bin/hdiutil \"$@\"\n"
+            "echo >> '%(n)s'\n"
+            "[ $(wc -l < '%(n)s') -eq %(number)d ] || exec /usr/bin/hdiutil \"$@\"\n"
+            "touch '%(up)s'; sleep 2\n"
+            "/usr/bin/hdiutil \"$@\"; touch '%(over)s'"
+            % {"n": self.at("attached"), "number": number, "up": self.at("support/up"),
+               "over": self.at("over")})
+        answer = self.do("quit-launch", **dict(fake, TEST_HDIUTIL_TIMEOUT="60", **env))
+        # Without the wait, it goes on after the app.
+        deadline = time.time() + 20
+        while not os.path.exists(self.at("over")) and time.time() < deadline:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        self.assertFalse(os.path.ismount(self.mount), "mounted without the app")
+        self.assertTrue(answer["closed"])
+        return answer
+
+    def test_a_quit_while_the_first_launch_mounts_the_vault(self):
+        self.assertIn("quitting", self.quit_at_attach(1, TEST_LATE="1")["late"])
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.records(self.inside), 0)
+
+    def test_a_quit_while_a_move_mounts_the_vault(self):
+        for number in (1, 2):
+            with self.subTest(number):
+                self.make_plain(3)
+                self.quit_at_attach(number)
+                self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+                self.assertEqual(self.records(self.inside), 3)
+                self.assertFalse(os.path.lexists(self.plain))
+                self.do("erase")
+                for name in ("attached", "over", "support/up"):
+                    os.remove(self.at(name))
+
+    def test_a_quit_does_not_wait_for_the_lock_for_ever(self):
+        self.do("prepare")
+        with open(self.at("support/vault.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            answer = self.do("quit", TEST_QUIT_PATIENCE="1")
+        self.assertFalse(answer["closed"])
+        self.assertLess(answer["seconds"], 5)
+        with open(self.at("support/vault.log")) as f:
+            self.assertIn("still opening it", f.read())
 
     def test_a_vault_that_a_crash_left_open_is_used_and_closed(self):
         self.do("prepare")
