@@ -375,6 +375,32 @@ class Vault(unittest.TestCase):
             self.assertEqual(sum("ingest" in line for line in f), 1)
         self.assert_gone(self.at("support/up"))
 
+    def test_a_halt_kills_a_writer_that_does_not_listen_and_the_index_is_whole(self):
+        self.make_plain(3)
+        # A committed row, then a big transaction that is never committed.
+        script = self.script(
+            "import signal, sqlite3\n"
+            "if 'ingest' not in sys.argv: sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "db = sqlite3.connect(%r)\n"
+            "db.execute('PRAGMA cache_size = 10')\n"
+            "db.execute('CREATE TABLE extra (b)')\n"
+            "db.execute('INSERT INTO extra VALUES (1)')\n"
+            "db.commit()\n"
+            "for _ in range(2000): db.execute('INSERT INTO extra VALUES (randomblob(4000))')\n"
+            "db.execute('DELETE FROM record')\n"
+            "open(%r, 'w').write(str(os.getpid()))\n"
+            "os.rename(%r, %r)\n"
+            "time.sleep(300)\n" % (self.plain, self.at("pid"), self.at("pid"),
+                                    self.at("support/up")))
+        self.assertEqual(self.do("indexer", TEST_SCRIPT=script)["halted"], True)
+        self.assert_gone(self.at("support/up"))
+        with sqlite3.connect(self.plain) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM extra").fetchone(), (1,))
+        db.close()
+        self.assertEqual(self.records(self.plain), 3)
+
     # 2. A creation that fails.
 
     def test_a_failed_mount_leaves_no_plaintext_and_is_tried_again(self):
