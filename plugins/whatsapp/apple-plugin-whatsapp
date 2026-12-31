@@ -49,7 +49,7 @@ import subprocess
 import sys
 import urllib.parse
 
-VERSION = "26.1230.0"
+VERSION = "26.1230.1"
 NAME = "whatsapp"
 
 HOME = os.path.expanduser("~")
