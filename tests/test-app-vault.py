@@ -1144,6 +1144,15 @@ class Vault(unittest.TestCase):
         # One try: 1 second, 5 for SIGTERM, and SIGKILL.
         self.assertLess(answer["seconds"], 15)
 
+    def test_a_quit_says_that_the_image_can_still_be_attached(self):
+        self.do("prepare")
+        answer = self.do("quit", **self.hdiutil(
+            "/usr/bin/hdiutil \"$@\"; echo 'invented reason' >&2; exit 1"))
+        self.assertFalse(os.path.ismount(self.mount))
+        self.assertFalse(answer["closed"])
+        with open(self.at("support/vault.log")) as f:
+            self.assertIn("can still be attached: invented reason", f.read())
+
     def quit_at_attach(self, number, **env):
         """Quit while the attach with this number runs. It takes two seconds more."""
         fake = self.hdiutil(

@@ -303,7 +303,12 @@ final class Vault: ObservableObject {
     nonisolated private static func closeVault(by deadline: Date) -> String? {
         while mountedNow() {
             let said = unmount(timeout: Paths.quitUnmountTimeout)
-            guard mountedNow() else { break }
+            guard mountedNow() else {
+                // ⚠️ The volume can go and the image stay attached, unlocked.
+                return said.map {
+                    "the volume is closed, but the image can still be attached: \($0)"
+                }
+            }
             guard Date().addingTimeInterval(0.5) < deadline else {
                 return "the vault is still open at \(mountPoint.path), because it did not "
                     + "close: \(said ?? "no error")"
