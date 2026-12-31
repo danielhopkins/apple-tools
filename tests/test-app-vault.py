@@ -77,7 +77,7 @@ import Foundation
 @main enum Main {
     /// Let the main actor work until `done`, as the app's run loop does.
     @MainActor static func spin(_ done: () -> Bool) {
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(60)
         while !done(), Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
@@ -1163,7 +1163,10 @@ class Vault(unittest.TestCase):
             "/usr/bin/hdiutil \"$@\"; touch '%(over)s'"
             % {"n": self.at("attached"), "number": number, "up": self.at("support/up"),
                "over": self.at("over")})
-        answer = self.do("quit-launch", **dict(fake, TEST_HDIUTIL_TIMEOUT="60", **env))
+        # More time than the app gives: `hdiutil` is slow on a busy Mac, and
+        # other tests look at the limits.
+        answer = self.do("quit-launch", **dict(
+            fake, TEST_HDIUTIL_TIMEOUT="60", TEST_QUIT_PATIENCE="50", TEST_UNMOUNT_TIMEOUT="50", **env))
         # Without the wait, it goes on after the app.
         deadline = time.time() + 20
         while not os.path.exists(self.at("over")) and time.time() < deadline:
@@ -1183,6 +1186,8 @@ class Vault(unittest.TestCase):
             with self.subTest(number):
                 self.make_plain(3)
                 self.quit_at_attach(number)
+                # It stopped, and did not do the rest of the move first.
+                self.assertTrue(os.path.exists(self.plain))
                 self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
                 self.assertEqual(self.records(self.inside), 3)
                 self.assertFalse(os.path.lexists(self.plain))

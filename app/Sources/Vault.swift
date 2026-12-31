@@ -195,6 +195,7 @@ final class Vault: ObservableObject {
         guard try isAbsent(image) else {
             throw Failure("there is an encrypted image already; it was not replaced")
         }
+        try stopIfQuitting()
         let key = try keyForNewImage()
         let half = newImage
         try? FileManager.default.removeItem(at: half)
@@ -213,7 +214,7 @@ final class Vault: ObservableObject {
     }
 
     nonisolated static func mount() throws {
-        guard !quitting.withLock({ $0 }) else { throw Failure("AppleTools is quitting") }
+        try stopIfQuitting()
         guard let key = try Paths.vaultKey.read() else {
             // 🛑 "Delete the Index" deletes the plain file too, so it is no
             // advice while that one is there.
@@ -298,6 +299,12 @@ final class Vault: ObservableObject {
 
     /// Set once, by the quit. No `mount` starts after it.
     nonisolated static let quitting = OSAllocatedUnfairLock(initialState: false)
+
+    /// Before each slow step of the launch, which has the lock that the quit
+    /// waits for. ⚠️ Only where a failure is safe already.
+    nonisolated static func stopIfQuitting() throws {
+        if quitting.withLock({ $0 }) { throw Failure("AppleTools is quitting") }
+    }
 
     /// Returns why the vault is not closed.
     nonisolated private static func closeVault(by deadline: Date) -> String? {

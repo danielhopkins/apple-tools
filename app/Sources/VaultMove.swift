@@ -344,6 +344,7 @@ extension Vault {
     /// (measured on macOS 27.3), so "busy" means that the key is right. Any other
     /// answer stops the move.
     nonisolated private static func checkKey() throws {
+        try stopIfQuitting()
         guard let key = try Paths.vaultKey.read() else {
             throw Failure("the vault key is gone from the Keychain")
         }
@@ -440,6 +441,7 @@ extension Vault {
         }
         var at: off_t = 0
         while true {
+            try stopIfQuitting()
             let count = try fill(one, a, at)
             guard try fill(two, b, at) == count, memcmp(a, b, count) == 0 else { return false }
             if count < size { return true }
