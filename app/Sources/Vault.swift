@@ -20,7 +20,9 @@
 //   🛑 WHILE MOUNTED, any process running as this user can still read it
 //
 // That last line is the same exposure the plaintext file always had, now
-// limited to the time the app is running rather than forever. It is an
+// limited to the time the volume is mounted: from the launch to the quit, and
+// longer after a crash, or when another program holds the index at the quit.
+// See `closeForQuit`. It is an
 // improvement and it is not a solution. Anything stronger needs the readers
 // themselves to hold a key, which is the SQLCipher work above.
 
@@ -243,11 +245,54 @@ final class Vault: ObservableObject {
                      timeout: .infinity)
     }
 
-    nonisolated static func unmount() {
+    nonisolated static func unmount(timeout: TimeInterval = Paths.unmountTimeout) {
         // ⚠️ Best effort. A busy volume refuses, and forcing it while an ingest
         // is writing would corrupt the index.
         try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil,
-                     timeout: Paths.unmountTimeout)
+                     timeout: timeout)
+    }
+
+    /// Close the vault because the app quits. False when it is still open.
+    /// Stop the search endpoint before this.
+    ///
+    /// 🛑 THE CHILDREN FIRST. An ingest outlives the app, and with the index
+    /// open in it every detach fails. The volume then stayed mounted, and
+    /// readable, with no app to close it.
+    ///
+    /// ⚠️ A child needs a moment to end, up to five seconds if it ignores
+    /// SIGTERM, so one try is not enough. NEVER `-force`: see `unmount`.
+    ///
+    /// ⚠️ THE MAIN THREAD WAITS HERE, so nothing in it may need the main actor.
+    /// The last try starts before `quitPatience` is over and ends at most
+    /// `quitUnmountTimeout` and `Child.run`'s ten seconds later.
+    @MainActor static func closeForQuit(_ indexer: Indexer) -> Bool {
+        indexer.halt {}
+        let deadline = Date().addingTimeInterval(Paths.quitPatience)
+        while mountedNow() {
+            unmount(timeout: Paths.quitUnmountTimeout)
+            guard mountedNow() else { break }
+            guard Date().addingTimeInterval(0.5) < deadline else {
+                writeLog("the app quit and the vault is still open at \(mountPoint.path), "
+                         + "because it did not close. Other programs of this user can read "
+                         + "the index until it closes. The next quit tries again.")
+                return false
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        return true
+    }
+
+    /// For what no window shows, or shows only until the next launch.
+    nonisolated static func writeLog(_ line: String) {
+        let note = "\(Date()): \(line)\n"
+        let path = Paths.logDirectory.appendingPathComponent("vault.log")
+        if let handle = try? FileHandle(forWritingTo: path) {
+            handle.seekToEndOfFile()
+            handle.write(note.data(using: .utf8)!)
+            try? handle.close()
+        } else {
+            try? note.write(to: path, atomically: true, encoding: .utf8)
+        }
     }
 
     /// Delete the index, the image and the key. Call it when no ingest runs.

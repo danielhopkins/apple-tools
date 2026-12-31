@@ -179,10 +179,10 @@ to anyone, and after any test run on real data.
    | a Time Machine or cloud backup | copies **ciphertext** |
    | a stolen or discarded disk | gives up **nothing** |
    | deleting the key | makes 812 MB of decoded mail **inert** — real revocation |
-   | **while the app runs** | the volume is **mounted and readable** by anything running as you |
+   | **while the app runs**, and after a crash or a quit that could not close it | the volume is **mounted and readable** by anything running as you |
 
    That last row is the same exposure the plaintext file always had, now
-   limited to the time the app is open rather than forever. **It is an
+   limited to the time the volume is mounted rather than forever. **It is an
    improvement and it is not a solution.**
 
    ⚠️ **One prediction here was measured and is wrong.** This section said "a

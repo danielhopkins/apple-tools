@@ -40,6 +40,8 @@ enum Paths {
     static let hdiutil = URL(fileURLWithPath: env["TEST_HDIUTIL"] ?? "/usr/bin/hdiutil")
     static let hdiutilTimeout = TimeInterval(env["TEST_HDIUTIL_TIMEOUT"] ?? "60")!
     static let unmountTimeout = TimeInterval(env["TEST_UNMOUNT_TIMEOUT"] ?? "20")!
+    static let quitUnmountTimeout = TimeInterval(env["TEST_UNMOUNT_TIMEOUT"] ?? "10")!
+    static let quitPatience = TimeInterval(env["TEST_QUIT_PATIENCE"] ?? "10")!
     static let indexScript: URL? = URL(fileURLWithPath: env["TEST_SCRIPT"]!)
     static let python = URL(fileURLWithPath: "/usr/bin/python3")
     static let initTimeout = TimeInterval(env["TEST_INIT_TIMEOUT"] ?? "60")!
@@ -137,6 +139,23 @@ import Foundation
             spin { over }
             indexer.refresh()
             answer["halted"] = over && !indexer.isRunning
+        case "quit":
+            // As `AppModel.willQuit`, with a search endpoint that `TEST_SEARCH` is.
+            let search = Process()
+            search.executableURL = Paths.python
+            search.arguments = ["-c", Paths.env["TEST_SEARCH"] ?? "", Vault.databaseInVault.path]
+            try search.run()
+            let indexer = Indexer()
+            indexer.blocked = false
+            if Paths.env["TEST_SCRIPT"]!.hasPrefix(Paths.supportDirectory.path) { indexer.refresh() }
+            for name in (Paths.env["TEST_UP"] ?? "").split(separator: " ") {
+                let up = Paths.supportDirectory.appendingPathComponent(String(name)).path
+                spin { FileManager.default.fileExists(atPath: up) }
+            }
+            let started = Date()
+            Child.end(search)
+            let closed = Vault.closeForQuit(indexer)
+            answer = ["closed": closed, "seconds": Date().timeIntervalSince(started)]
         case "stop-nothing":
             Child.stop(Process(), SIGTERM)
             answer = ["alive": true]
@@ -1036,6 +1055,85 @@ class Vault(unittest.TestCase):
         self.do("unmount", **hangs)
         self.assertLess(time.time() - started, 20)
         self.assertTrue(os.path.ismount(self.mount))
+
+    # The quit.
+
+    HOLDS = ("import os, signal, sqlite3, sys, time\n"
+             "%s\n"
+             "db = sqlite3.connect(sys.argv[%d])\n"
+             "db.execute('SELECT COUNT(*) FROM record').fetchone()\n"
+             "open(%r, 'w').write(str(os.getpid()))\n"
+             "os.rename(%r, %r)\n"
+             "time.sleep(300)\n")
+    DEAF = "signal.signal(signal.SIGTERM, signal.SIG_IGN)"
+
+    def holds(self, name, argument, before=""):
+        """A program that has the index open and says so in support/`name`."""
+        half = self.at(name)
+        return self.HOLDS % (before, argument, half, half, self.at("support/" + name))
+
+    def writer(self, before=""):
+        # In the support folder: that tells "quit" to start a cycle.
+        path = self.at("support/index.py")
+        with open(path, "w") as f:
+            f.write("import sys\nif 'ingest' not in sys.argv: sys.exit(1)\n"
+                    + self.holds("up", 2, before))
+        return path
+
+    def assert_closed_at_quit(self, **env):
+        answer = self.do("quit", **env)
+        self.assertTrue(answer["closed"])
+        self.assertFalse(os.path.ismount(self.mount))
+        self.assertFalse(os.path.exists(self.at("support/vault.log")))
+        return answer["seconds"]
+
+    def test_a_quit_during_an_ingest_closes_the_vault(self):
+        for before in ("", self.DEAF):
+            with self.subTest(before):
+                self.do("prepare")
+                self.assert_closed_at_quit(TEST_SCRIPT=self.writer(before), TEST_UP="up")
+                self.assert_gone(self.at("support/up"))
+                os.remove(self.at("support/up"))
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.records(self.inside), 0)
+
+    def test_a_quit_ends_a_search_endpoint_that_does_not_listen(self):
+        self.do("prepare")
+        self.assert_closed_at_quit(TEST_SEARCH=self.holds("search", 1, self.DEAF),
+                                   TEST_UP="search")
+        self.assert_gone(self.at("support/search"))
+
+    def test_a_quit_waits_for_a_reader_that_ends_by_itself(self):
+        self.do("prepare")
+        with open(self.inside) as f:
+            reader = subprocess.Popen(["/bin/sleep", "3"], stdin=f)
+        self.addCleanup(reader.wait)
+        self.assert_closed_at_quit()
+
+    def test_a_quit_ends_and_says_that_the_vault_is_still_open(self):
+        self.do("prepare")
+        with open(self.inside, "rb"):
+            answer = self.do("quit", TEST_QUIT_PATIENCE="2")
+        self.assertFalse(answer["closed"])
+        self.assertLess(answer["seconds"], 15)
+        self.assertTrue(os.path.ismount(self.mount))
+        with open(self.at("support/vault.log")) as f:
+            self.assertIn("still open", f.read())
+
+    def test_a_quit_ends_when_hdiutil_does_not(self):
+        self.do("prepare")
+        answer = self.do("quit", TEST_UNMOUNT_TIMEOUT="1", TEST_QUIT_PATIENCE="1",
+                         **self.hdiutil("trap '' TERM; while :; do sleep 1; done"))
+        self.assertFalse(answer["closed"])
+        # One try: 1 second, 5 for SIGTERM, and SIGKILL.
+        self.assertLess(answer["seconds"], 15)
+
+    def test_a_vault_that_a_crash_left_open_is_used_and_closed(self):
+        self.do("prepare")
+        # `do` ends without a quit, as a crash does.
+        self.assertTrue(os.path.ismount(self.mount))
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assert_closed_at_quit()
 
     def test_a_lot_of_output_does_not_hang(self):
         loud = self.hdiutil("exec 0<&-; head -c 300000 /dev/zero | tr '\\0' x >&2; exit 1")

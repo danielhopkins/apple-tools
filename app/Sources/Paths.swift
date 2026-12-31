@@ -50,9 +50,12 @@ enum Paths {
     /// Seconds are normal. ⚠️ An image that was not detached cleanly is checked
     /// first, and that can take minutes.
     static let hdiutilTimeout: TimeInterval = 300
-    /// The app waits for this one when it quits. ⚠️ A healthy detach took up to
+    /// A delete waits for this one. ⚠️ A healthy detach took up to
     /// 8 seconds on a busy Mac.
     static let unmountTimeout: TimeInterval = 20
+    /// The same at the quit, which tries again until `quitPatience` is over.
+    static let quitUnmountTimeout: TimeInterval = 10
+    static let quitPatience: TimeInterval = 10
     /// 🛑 The socket stays OUTSIDE the vault. It is a rendezvous point, not
     /// data, and putting it on a volume that unmounts would break every client
     /// the moment the app quit.

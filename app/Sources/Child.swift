@@ -180,6 +180,15 @@ enum Child {
         }
     }
 
+    /// Stop a child that nobody waits for: ask, and after `grace` do not ask.
+    static func end(_ task: Process, grace: TimeInterval = 2) {
+        stop(task, SIGTERM)
+        DispatchQueue.global().asyncAfter(deadline: .now() + grace) {
+            // ⚠️ Its pid is its own for as long as it runs.
+            if task.isRunning { stop(task, SIGKILL) }
+        }
+    }
+
     /// Run one of the eight tools through the `apple` dispatcher.
     static func apple(_ arguments: [String], timeout: TimeInterval = 120) -> ChildResult {
         guard let helpers = Paths.helpersDirectory else {
