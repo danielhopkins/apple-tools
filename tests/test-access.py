@@ -66,6 +66,18 @@ class WhichCopy(unittest.TestCase):
         self.assertEqual(self.run_apple("reminders"), "bin a b c")
         self.assertEqual(self.run_apple("calendar"), "app a b c")
 
+    def test_request_access_skips_the_proxy(self):
+        self.stub(self.root, "proxy")
+        env = {**os.environ, "APPLE_TOOLS_APP_HELPERS": self.app,
+               "APPLE_TOOLS_PROXY": "always",
+               "APPLE_TOOLS_PROXY_CLIENT": os.path.join(self.root, "proxy")}
+        env.pop("APPLE_TOOLS_BIN", None)
+        for command, copy in (("request-access", "app"),
+                              ("status", os.path.basename(self.root))):
+            r = subprocess.run([os.path.join(self.brew, "apple"), "contacts", command],
+                               env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.split()[0], copy, command)
+
     def test_an_override_still_wins(self):
         dev = os.path.join(self.root, "dev")
         os.mkdir(dev)

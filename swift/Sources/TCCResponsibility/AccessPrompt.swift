@@ -7,9 +7,12 @@ import Foundation
 /// or a scheduled job that reads Calendar with no grant used to wait on a window
 /// nobody could see; one waited for over an hour. So a tool asks only when a
 /// person seems to be there, waits a limited time, and otherwise exits 77.
+///
+/// ⚠️ This covers Reminders, Calendars and Contacts, not Automation: a contact
+/// note write (`NoteWriter`) can still open a window and wait on it.
 public enum AccessPrompt {
-    /// `EX_NOPERM` from sysexits. Every "no permission" failure of `reminders`,
-    /// `apple-calendar` and `apple-contacts` exits with it and with nothing else.
+    /// `EX_NOPERM` from sysexits. `reminders`, `apple-calendar` and
+    /// `apple-contacts` exit with it when they lack that permission.
     public static let noPermission: Int32 = 77
 
     /// How long a window may stay unanswered.

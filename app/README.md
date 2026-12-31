@@ -614,7 +614,10 @@ The Cellar path carries the version, so every `brew upgrade` lost the grant, and
 a Developer ID signature alone would not have kept it. So the formula's
 `bin/apple` runs the app's copy of those three whenever the app is installed.
 ⚠️ The app and the formula update separately, so the copy it runs can be older
-than the `apple` that runs it. `apple --which` shows which one it is.
+than the `apple` that runs it. `apple --which` shows which one it is. 🛑 So
+release the app before the formula, or with it. An app from before exit 77 and
+`request-access` still waits without a limit, and its `apple-contacts` takes
+`request-access` for a search term.
 
 🛑 **`brew zap` deletes the index AND its Keychain key.** Leaving an encrypted
 image and a key behind after an uninstall is worse than deleting them.

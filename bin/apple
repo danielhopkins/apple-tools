@@ -459,7 +459,9 @@ main() {
     #           that does have Full Disk Access
     #   never   never proxy, so a failure is this terminal's own
     local want="${APPLE_TOOLS_PROXY:-auto}"
-    if [ "$want" != never ] \
+    # `request-access` skips the proxy: the app runs its children with
+    # APPLE_TOOLS_NONINTERACTIVE=1, so there it would refuse to ask.
+    if [ "$want" != never ] && [ "${1:-}" != request-access ] \
        && { [ "$want" = always ] || ! terminal_can_read; } \
        && proxy="$(proxy_client)"; then
         # `|| status=$?` keeps the call in a condition context. A bare call

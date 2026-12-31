@@ -821,7 +821,8 @@ that as normal, not as something broken.
 on stdin it does not open the permission window, so do not retry. The error names
 a `request-access` command that does open it; run that only when the user is at
 the Mac and asks for it. Set `APPLE_TOOLS_NONINTERACTIVE=1` to be sure that
-nothing asks.
+they never ask for it. Writing a contact's *note* is not covered: it needs
+Automation → Contacts, and can still open a window and wait for an answer.
 
 Notes (Full Disk Access) and Mail (Automation) are the exceptions: those two are
 still granted to the calling terminal.

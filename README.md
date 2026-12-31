@@ -252,19 +252,26 @@ Two consequences worth knowing:
   whenever access already succeeds, so nobody who has already approved their
   terminal is disturbed, and no extra process is spawned.
 
-**A missing permission never waits forever.** A request does not return until
-somebody answers the window, so with nobody there a read used to hang. Now:
+**A missing Reminders, Calendar or Contacts permission never waits forever.** A
+request does not return until somebody answers the window, so with nobody there
+a read used to hang. Now:
 
 | Situation | What `reminders`, `apple-calendar`, `apple-contacts` do |
 |---|---|
 | stdin is not a terminal, or `APPLE_TOOLS_NONINTERACTIVE=1` | exit 77 at once, no window |
 | a terminal, and nobody answers | exit 77 after 60 seconds |
-| denied, restricted, or "Add Only" | exit 77, naming the System Settings row |
+| denied, or "Add Only" | exit 77, naming the System Settings row |
+| restricted by a device policy | exit 77 |
 | `<tool> request-access` | ask, even with no terminal on stdin |
 
 77 is `EX_NOPERM`, and nothing else in these tools exits with it. An agent that
 runs inside a terminal should set `APPLE_TOOLS_NONINTERACTIVE=1`; it wins over
 `request-access` too.
+
+⚠️ **Automation is not covered.** Writing a contact's note goes through
+Contacts.app and needs Automation → Contacts. That write can still open a window
+and wait on it, whatever the setting says. With the app installed, the grant it
+needs is AppleTools', so the first note write may ask once more.
 
 This also needs the usage description (`NSContactsUsageDescription` and
 friends) to be in the binary. A CLI has no bundle, so `Package.swift` embeds a
