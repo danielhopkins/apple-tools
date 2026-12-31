@@ -317,6 +317,8 @@ final class Vault: ObservableObject {
         do {
             try whileLocked(wait: wait, log: log) {
                 entered = true
+                // The window still shows the wait.
+                log("deleting the index…")
                 // The copy that had the lock can have made a new key.
                 destroyKey()
                 try eraseFiles(patience: patience)

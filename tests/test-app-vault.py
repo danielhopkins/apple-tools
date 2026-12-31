@@ -120,8 +120,12 @@ import Foundation
             Vault.destroyKey()
         case "erase":
             let wait = TimeInterval(Paths.env["TEST_WAIT"] ?? "60")!
-            do { try Vault.erase(wait: wait, patience: 2); answer = ["failure": ""] }
+            var said: [String] = []
+            do { try Vault.erase(wait: wait, patience: 2) { said.append($0) }; answer = ["failure": ""] }
             catch { answer = ["failure": "\(error)"] }
+            if let path = Paths.env["TEST_SAID"] {
+                try said.joined(separator: "\\n").write(toFile: path, atomically: true, encoding: .utf8)
+            }
         case "indexer":
             // Every way into the indexer, first before the launch is over.
             let indexer = Indexer()
@@ -1173,10 +1177,13 @@ class Vault(unittest.TestCase):
             self.assertEqual(self.do("key")["key"], "")
             self.assertTrue(os.path.isdir(self.image))
             # The other copy makes a key while this one waits.
-            waiting = self.start("erase")
+            waiting = self.start("erase", TEST_SAID=self.at("said"))
             time.sleep(1)
             self.do("add", "a key of the other copy")
         self.assertEqual(self.finish(waiting), {"failure": ""})
+        with open(self.at("said")) as f:
+            self.assertEqual(f.read().split("\n"),
+                             ["waiting for another copy of AppleTools…", "deleting the index…"])
         self.assertEqual(self.do("key")["key"], "")
         self.assertFalse(os.path.lexists(self.image))
 
