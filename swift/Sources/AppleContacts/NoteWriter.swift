@@ -198,7 +198,7 @@ enum NoteWriter {
     private static func explain(_ detail: String, id: String) -> String {
         if detail.contains("-1743") || detail.lowercased().contains("not authorized") {
             return """
-                Contacts.app refused the note write: this terminal does not have \
+                Contacts.app refused the note write: this command does not have \
                 Automation → Contacts. Writing a note is the one thing that needs it; \
                 every other field, and every read, does not.
                 Grant it in \(settingsPath), then try again.

@@ -150,6 +150,10 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "TCCResponsibilityTests",
+            dependencies: ["TCCResponsibility"]
+        ),
+        .testTarget(
             name: "RemindersTests",
             dependencies: ["RemindersLibrary"]
         ),

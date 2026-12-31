@@ -32,7 +32,11 @@ apple contacts groups delete GROUP
 apple contacts groups members GROUP [--plain]
 apple contacts groups add GROUP CONTACT-ID [--json]
 apple contacts groups remove GROUP CONTACT-ID [--json]
+apple contacts request-access                  # ask for the permission; a person must answer
 ```
+
+No permission exits **77**, at once when no person seems to be there.
+`request-access` opens the window that asks. See [Permissions](../README.md#permissions).
 
 `GROUP` accepts a group id **or** an unambiguous group name.
 

@@ -31,7 +31,11 @@ apple calendar sync-status ID [--json]        # did this one write reach the ser
 apple calendar unsynced [--calendar NAME] [--json]   # everything that did not
 apple calendar sync-errors [--json]           # what Calendar recorded and hid
 apple calendar resync ID [--dry-run] [--force] [--json]   # rebuild a stuck event
+apple calendar request-access                  # ask for the permission; a person must answer
 ```
+
+No permission exits **77**, at once when no person seems to be there.
+`request-access` opens the window that asks. See [Permissions](../README.md#permissions).
 
 Dates accept natural language (`tomorrow 2pm`) or `YYYY-MM-DD [HH:MM]`. Default
 event length is 1 hour. `--calendar` must match a name from `calendars` exactly

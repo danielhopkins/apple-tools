@@ -9,7 +9,8 @@
 //
 // 🛑 A tool typed into a terminal is still attributed to the TERMINAL, wherever
 // its binary lives. Putting the helpers in the bundle changes nothing about
-// that. Only children the app itself spawns inherit the app's grants.
+// that. Only children the app itself spawns inherit the app's grants — except
+// the three tools that disclaim, which macOS then keys to this bundle.
 
 import Foundation
 

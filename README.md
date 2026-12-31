@@ -69,7 +69,8 @@ Automation are attributed to **whatever terminal launched the tool**, so those
 four really do depend on where you run them.
 
 macOS only shows a prompt the first time; after that the request returns
-silently. Calendar has a third state worth knowing about — "Add Only"
+silently. These three open it only when a person seems to be there, and otherwise
+exit 77 — see [Permissions](#permissions). Calendar has a third state worth knowing about — "Add Only"
 (`writeOnly`), which looks granted but cannot read events and is never offered
 an upgrade prompt. `apple calendar status` reports the real state without
 prompting; the fix is a manual toggle to "Full Access" in System Settings.
@@ -238,15 +239,40 @@ disappears the tools quietly fall back to the old behaviour.
 
 Two consequences worth knowing:
 
-- **The grant is per-binary.** `reminders`, `apple-calendar` and
-  `apple-contacts` each get their own row in System Settings, under their own
-  name. An upgrade sometimes asks again and sometimes doesn't — 26.727.8 → .9
-  re-prompted, .9 → .10 did not, both landing in a new Cellar directory — so
-  treat a fresh prompt after upgrading as expected. Rebuilding in place has
-  never re-prompted.
+- **The grant is per-path, and Homebrew's path carries the version.**
+  `reminders`, `apple-calendar` and `apple-contacts` each get their own row in
+  System Settings, under their own name, and expect each upgrade to ask again:
+  the same file copied to another path reads `notDetermined`. (One upgrade,
+  26.727.9 → .10, was recorded as not asking; nobody has explained it.)
+  **With AppleTools.app installed, that stops.** `apple` then runs the copies
+  inside the app, which macOS keys to the app's bundle id. The rows to look for
+  are "AppleTools", and the bare commands `reminders`, `apple-calendar` and
+  `apple-contacts` still run Homebrew's copies with their own grants.
 - **An existing terminal-keyed grant still works.** The re-execution is skipped
   whenever access already succeeds, so nobody who has already approved their
   terminal is disturbed, and no extra process is spawned.
+
+**A missing Reminders, Calendar or Contacts permission never waits forever.** A
+request does not return until somebody answers the window, so with nobody there
+a read used to hang. Now:
+
+| Situation | What `reminders`, `apple-calendar`, `apple-contacts` do |
+|---|---|
+| stdin is not a terminal, or `APPLE_TOOLS_NONINTERACTIVE=1` | exit 77 at once, no window |
+| a terminal, and nobody answers | exit 77 after 60 seconds |
+| denied, or "Add Only" | exit 77, naming the System Settings row |
+| restricted by a device policy | exit 77 |
+| `<tool> request-access` | ask, even with no terminal on stdin |
+
+77 is `EX_NOPERM`, and nothing else in these tools exits with it. An agent that
+runs inside a terminal should set `APPLE_TOOLS_NONINTERACTIVE=1`; it wins over
+`request-access` too.
+
+⚠️ **Automation is not covered.** Writing a contact's note goes through
+Contacts.app and needs Automation → Contacts. That write can still open a window
+and wait on it, whatever the setting says. With the app installed, macOS probably
+wants that grant for AppleTools, so the first note write may ask once more. That
+is not measured.
 
 This also needs the usage description (`NSContactsUsageDescription` and
 friends) to be in the binary. A CLI has no bundle, so `Package.swift` embeds a

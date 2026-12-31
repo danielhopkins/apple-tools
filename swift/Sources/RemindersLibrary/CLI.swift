@@ -2,6 +2,7 @@ import AppleToolsVersion
 import ArgumentParser
 import EventKit
 import Foundation
+import TCCResponsibility
 
 private let reminders = Reminders()
 
@@ -31,7 +32,7 @@ private struct Status: ParsableCommand {
         // grant rather than the one every other command actually uses.
         Reminders.claimOwnTCCIdentity()
 
-        let settingsPath = "System Settings → Privacy & Security → Reminders"
+        let settingsPath = AccessPrompt.settings("Reminders")
         let (name, usable, advice): (String, Bool, String?) = {
             switch EKEventStore.authorizationStatus(for: .reminder) {
             case .fullAccess:    return ("fullAccess", true, nil)
@@ -41,7 +42,7 @@ private struct Status: ParsableCommand {
             case .denied:        return ("denied", false, "Re-enable in \(settingsPath).")
             case .restricted:    return ("restricted", false, "Blocked by device policy.")
             case .notDetermined: return ("notDetermined", false,
-                "Run any command to trigger the permission prompt.")
+                AccessPrompt.howToAsk)
             @unknown default:    return ("unknown", false, nil)
             }
         }()
@@ -56,6 +57,16 @@ private struct Status: ParsableCommand {
             print("Reminders access: \(name)\(usable ? "" : "  (cannot read reminders)")")
             if let advice { print(advice) }
         }
+    }
+}
+
+private struct RequestAccess: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Ask macOS for Reminders permission. Opens a window a person must answer")
+
+    func run() {
+        Reminders.requireAccess(explicit: true)
+        print("Reminders access: granted")
     }
 }
 
@@ -595,6 +606,7 @@ public struct CLI: ParsableCommand {
             NewList.self,
             ShowAll.self,
             Status.self,
+            RequestAccess.self,
         ]
     )
 

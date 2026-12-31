@@ -43,7 +43,9 @@ its own Full Disk Access. This one ran inside the app.
 
 ⚠️ **The tools still do not share the grant with a TERMINAL.** `apple mail
 search` typed into Ghostty is attributed to Ghostty, exactly as before. Only
-children the app itself spawns inherit. Route B in the design doc — an XPC proxy
+children the app itself spawns inherit — except `reminders`, `apple-calendar`
+and `apple-contacts`, which disclaim the terminal and so use the app's own
+grants from anywhere (see [Releasing the app](#releasing-the-app)). Route B in the design doc — an XPC proxy
 — is the only thing that changes that, and it is not built.
 
 ## 🛑 Two entitlements decide whether this app can hold a grant at all
@@ -592,11 +594,30 @@ helper it had just given one.
 
 🛑 **The cask neither depends on nor conflicts with the formula.** The design
 doc calls for `conflicts_with`, and that is wrong here. The cask puts **no**
-binary on `PATH` deliberately: a tool typed into a terminal is attributed to the
-terminal, and the three disclaiming tools key their grant to the **binary
-path** — so exposing the bundled copies would ask the user to grant Calendar,
-Reminders and Contacts again, at a new path, while the formula's copies already
-hold them.
+binary on `PATH` deliberately: `apple` must be the formula's, and a tool that
+reads a store under Full Disk Access is attributed to the terminal wherever its
+binary lives.
+
+✅ **The bundled `reminders`, `apple-calendar` and `apple-contacts` do NOT ask
+again.** This file said they would, because their grant is keyed to the binary
+path. That is true of a bare binary and false inside a bundle. Measured
+2026-12-30 on macOS 27.3, with `status` run from a terminal:
+
+| Copy | What tccd keys it to | Result |
+|---|---|---|
+| `Cellar/apple-tools/26.1230.0/bin/reminders` | that path | `fullAccess` |
+| the same file, copied to `/tmp` | the `/tmp` path | `notDetermined` |
+| the app's copy, copied to `/tmp` | the `/tmp` path | `notDetermined` |
+| the app's copy, in the app | `com.boulderhopkins.apple-tools` | `fullAccess` |
+
+The Cellar path carries the version, so every `brew upgrade` lost the grant, and
+a Developer ID signature alone would not have kept it. So the formula's
+`bin/apple` runs the app's copy of those three whenever the app is installed.
+⚠️ The app and the formula update separately, so the copy it runs can be older
+than the `apple` that runs it. `apple --which` shows which one it is. 🛑 So
+release the app before the formula, or with it. An app from before exit 77 and
+`request-access` still waits without a limit, and its `apple-contacts` takes
+`request-access` for a search term.
 
 🛑 **`brew zap` deletes the index AND its Keychain key.** Leaving an encrypted
 image and a key behind after an uninstall is worse than deleting them.
