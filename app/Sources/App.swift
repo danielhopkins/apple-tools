@@ -97,17 +97,18 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Mount the encrypted index, or make an empty one on a new Mac.
+    /// Mount the encrypted index, move an old one into it, or make an empty one
+    /// on a new Mac.
     ///
-    /// ⚠️ OFF THE MAIN THREAD. `hdiutil` takes seconds, and another copy of the
-    /// app can hold the lock for longer.
+    /// ⚠️ OFF THE MAIN THREAD. `hdiutil` takes seconds, a move takes longer, and
+    /// another copy of the app can hold the lock for all of that.
     private func openVault(then ready: @escaping (_ usable: Bool) -> Void) {
         vault.read()
         DispatchQueue.global(qos: .userInitiated).async {
             let launch = Vault.prepare { line in
                 Task { @MainActor in self.vaultProgress = line }
             }
-            if let failure = launch.failure {
+            if let failure = launch.failure ?? launch.notice {
                 // 🛑 Write it down as well. This runs before any window exists,
                 // and the window forgets it at the next launch.
                 let note = "\(Date()): \(failure)\n"
@@ -122,6 +123,7 @@ final class AppModel: ObservableObject {
             }
             Task { @MainActor in
                 self.vaultFailure = launch.failure.map { "Nothing is indexed: \($0)" }
+                    ?? launch.notice
                 self.vault.read()
                 self.vaultProgress = nil
                 ready(launch.usable)
