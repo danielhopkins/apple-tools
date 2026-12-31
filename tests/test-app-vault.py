@@ -694,15 +694,15 @@ class Vault(unittest.TestCase):
         self.assertTrue(os.path.ismount(self.mount))
         self.assert_moved(3)
 
-    def closed_for_good(self, times):
-        """After a detach, `attach` fails this many times."""
+    def closed_for_good(self, times, status=1):
+        """After a detach, `attach` fails this many times, or says it did not."""
         return dict(self.hdiutil(
             'left="%s"\n'
             'if [ "$1" = attach ] && [ -s "$left" ]; then\n'
-            '  sed -i "" 1d "$left"; echo "attach failed - Resource busy" >&2; exit 1\n'
+            '  sed -i "" 1d "$left"; echo "attach failed - Resource busy" >&2; exit %d\n'
             'fi\n'
             '[ "$1" = detach ] && yes | head -%d > "$left"\n'
-            'exec /usr/bin/hdiutil "$@"' % (self.at("left"), times)), TEST_HDIUTIL_TIMEOUT="60")
+            'exec /usr/bin/hdiutil "$@"' % (self.at("left"), status, times)), TEST_HDIUTIL_TIMEOUT="60")
 
     def assert_closed_and_nothing_lost(self, plain):
         answer = self.do("prepare", **self.closed_for_good(1000))
@@ -725,6 +725,19 @@ class Vault(unittest.TestCase):
         self.assert_closed_and_nothing_lost(plain=3)
         self.assert_moved(3)
         self.assertEqual(self.indexes(), [3])
+
+    def test_an_attach_that_only_says_it_worked_is_not_tried_for_ever(self):
+        self.make_two()
+        process = self.start("prepare", **self.closed_for_good(1000, status=0))
+        try:
+            out, _ = process.communicate(timeout=40)
+        finally:
+            process.kill()
+        self.assertIn("the volume is not there", json.loads(out)["failure"])
+        with open(self.at("left")) as f:
+            self.assertGreater(len(f.readlines()), 980)
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.indexes(), [7, 8])
 
     def test_a_vault_that_opens_at_the_second_try(self):
         self.make_plain(3)

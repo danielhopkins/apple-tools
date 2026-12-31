@@ -327,10 +327,14 @@ extension Vault {
         // Whatever that said, the index in the vault is needed.
         let deadline = Date().addingTimeInterval(5)
         while !mountedNow() {
-            do { try mount() } catch {
-                guard Date() < deadline else { throw error }
-                Thread.sleep(forTimeInterval: 1)
+            let tried = Result { try mount() }
+            // ⚠️ Ask the filesystem also after a success.
+            if mountedNow() { break }
+            guard Date() < deadline else {
+                try tried.get()
+                throw Failure("hdiutil attached the image, but the volume is not there")
             }
+            Thread.sleep(forTimeInterval: 1)
         }
         try closed.get()
     }
