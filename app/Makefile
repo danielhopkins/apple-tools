@@ -71,8 +71,14 @@ run: build stop
 
 ## 🛑 Quit it properly. `pkill -9` leaves the search endpoint bound to the
 ## socket, and two daemons on one socket made a search take 10.7 seconds once.
+##
+## ⚠️ `osascript` does not wait for the end of the app, and SIGTERM ends it at
+## once. A quit closes the vault first, which takes about 30 seconds at most.
+QUIT_WAIT := 40
 stop:
 	-@osascript -e 'quit app "$(APP)"' 2>/dev/null
+	@n=0; while pgrep -x "$(APP)" >/dev/null && [ $$n -lt $(QUIT_WAIT) ]; do \
+	  sleep 1; n=$$((n + 1)); done
 	-@pkill -x $(APP) 2>/dev/null; true
 	@sleep 1
 
