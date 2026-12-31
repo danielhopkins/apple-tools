@@ -340,8 +340,10 @@ final class Vault: ObservableObject {
             Thread.sleep(forTimeInterval: 0.5)
         }
         let plain = Paths.plainDatabase.path
-        for path in [image.path, newImage.path, unfinished.path, moving.path,
-                     plain, plain + "-wal", plain + "-shm", plain + "-journal"]
+        // 🛑 THE PLAIN FILES FIRST. A file that cannot be deleted ends this, and
+        // the images are inert without the key.
+        for path in [plain, plain + "-wal", plain + "-shm", plain + "-journal",
+                     image.path, newImage.path, unfinished.path, moving.path]
         where try !isAbsent(URL(fileURLWithPath: path)) {
             try FileManager.default.removeItem(atPath: path)
         }

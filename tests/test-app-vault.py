@@ -1178,6 +1178,17 @@ class Vault(unittest.TestCase):
         self.assertEqual(self.do("key")["key"], "")
         self.assertFalse(os.path.lexists(self.image))
 
+    def test_erase_deletes_the_plain_index_before_an_image_that_it_cannot_delete(self):
+        self.make_plain(3)
+        for half in (self.image, self.at("support/index.new.sparsebundle")):
+            os.mkdir(half)
+            stuck = half + "/token"
+            open(stuck, "w").close()
+            os.chflags(stuck, stat.UF_IMMUTABLE)
+            self.addCleanup(lambda p=stuck: os.path.exists(p) and os.chflags(p, 0))
+        self.assertNotEqual(self.do("erase")["failure"], "")
+        self.assertFalse(os.path.lexists(self.plain))
+
     def test_erase_keeps_an_image_that_is_in_use(self):
         self.do("prepare")
         with open(self.inside, "rb"):
