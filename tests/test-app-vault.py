@@ -1118,7 +1118,9 @@ class Vault(unittest.TestCase):
         self.assertLess(answer["seconds"], 15)
         self.assertTrue(os.path.ismount(self.mount))
         with open(self.at("support/vault.log")) as f:
-            self.assertIn("still open", f.read())
+            said = f.read()
+        self.assertIn("still open", said)
+        self.assertIn("Resource busy", said)
 
     def test_a_quit_ends_when_hdiutil_does_not(self):
         self.do("prepare")
@@ -1178,6 +1180,13 @@ class Vault(unittest.TestCase):
         self.assertEqual(self.do("key")["key"], "")
         self.assertFalse(os.path.lexists(self.image))
 
+    def test_erase_with_a_detach_that_hangs_does_not_blame_another_process(self):
+        self.do("prepare")
+        said = self.do("erase", TEST_UNMOUNT_TIMEOUT="3", **self.hdiutil("sleep 300"))["failure"]
+        self.assertIn("detach did not finish in 3 seconds", said)
+        self.assertNotIn("process", said)
+        self.assertTrue(os.path.isdir(self.image))
+
     def test_erase_deletes_the_plain_index_before_an_image_that_it_cannot_delete(self):
         self.make_plain(3)
         for half in (self.image, self.at("support/index.new.sparsebundle")):
@@ -1192,7 +1201,7 @@ class Vault(unittest.TestCase):
     def test_erase_keeps_an_image_that_is_in_use(self):
         self.do("prepare")
         with open(self.inside, "rb"):
-            self.assertIn("still uses", self.do("erase")["failure"])
+            self.assertIn("Resource busy", self.do("erase")["failure"])
             self.assertTrue(os.path.isdir(self.image))
             self.assertEqual(self.do("key")["key"], "")
         self.quit()

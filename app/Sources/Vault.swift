@@ -245,11 +245,15 @@ final class Vault: ObservableObject {
                      timeout: .infinity)
     }
 
-    nonisolated static func unmount(timeout: TimeInterval = Paths.unmountTimeout) {
+    /// Returns what `hdiutil` said when it failed.
+    @discardableResult
+    nonisolated static func unmount(timeout: TimeInterval = Paths.unmountTimeout) -> String? {
         // ⚠️ Best effort. A busy volume refuses, and forcing it while an ingest
         // is writing would corrupt the index.
-        try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil,
-                     timeout: timeout)
+        do {
+            try hdiutil(["detach", mountPoint.path], key: nil, timeout: timeout)
+            return nil
+        } catch { return "\(error)" }
     }
 
     /// Close the vault because the app quits. False when it is still open.
@@ -269,11 +273,11 @@ final class Vault: ObservableObject {
         indexer.halt {}
         let deadline = Date().addingTimeInterval(Paths.quitPatience)
         while mountedNow() {
-            unmount(timeout: Paths.quitUnmountTimeout)
+            let said = unmount(timeout: Paths.quitUnmountTimeout)
             guard mountedNow() else { break }
             guard Date().addingTimeInterval(0.5) < deadline else {
                 writeLog("the app quit and the vault is still open at \(mountPoint.path), "
-                         + "because it did not close. Other programs of this user can read "
+                         + "because it did not close: \(said ?? "no error"). Other programs of this user can read "
                          + "the index until it closes. The next quit tries again.")
                 return false
             }
@@ -330,11 +334,11 @@ final class Vault: ObservableObject {
         // ⚠️ The search endpoint was only just told to stop.
         let deadline = Date().addingTimeInterval(patience)
         while mountedNow() {
-            unmount()
+            let said = unmount()
             guard mountedNow() else { break }
             guard Date() < deadline else {
-                throw Failure("the key is deleted, but another process still uses the "
-                              + "index, so its files are still there. Quit AppleTools, open "
+                throw Failure("the key is deleted, but the vault did not close, so its files "
+                              + "are still there: \(said ?? "no error"). Quit AppleTools, open "
                               + "it, and use \u{201c}Delete the Index\u{2026}\u{201d} again.")
             }
             Thread.sleep(forTimeInterval: 0.5)
