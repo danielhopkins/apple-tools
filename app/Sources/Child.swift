@@ -170,7 +170,11 @@ enum Child {
 
     /// Signal a child and everything it started. `Process` gives each child its
     /// own process group (measured on macOS 27), so this does not reach the app.
+    ///
+    /// 🛑 A process that never started has pid 0, and `kill(0)` signals the
+    /// group of the app itself.
     static func stop(_ task: Process, _ signal: Int32) {
+        guard task.processIdentifier > 0 else { return }
         if kill(-task.processIdentifier, signal) != 0, task.isRunning {
             kill(task.processIdentifier, signal)
         }

@@ -136,6 +136,9 @@ import Foundation
             spin { over }
             indexer.refresh()
             answer["halted"] = over && !indexer.isRunning
+        case "stop-nothing":
+            Child.stop(Process(), SIGTERM)
+            answer = ["alive": true]
         case "create":
             do { try Vault.create(); answer = ["failure": ""] }
             catch { answer = ["failure": "\\(error)"] }
@@ -1044,6 +1047,12 @@ class Vault(unittest.TestCase):
         self.assert_nothing_made(
             self.do("prepare", TEST_SCRIPT=slow, TEST_INIT_TIMEOUT="3"), "did not finish")
         self.assert_gone(self.at("pid"))
+
+    def test_a_child_that_never_started_is_not_the_app(self):
+        # In a session of its own: without the guard it stops its whole group.
+        done = subprocess.run([self.tool, "stop-nothing"], env=self.env, start_new_session=True,
+                              stdout=subprocess.PIPE)
+        self.assertEqual((done.returncode, done.stdout), (0, b'{"alive":true}'))
 
     def test_what_a_child_started_is_stopped_too(self):
         for leader in ("wait", "exit 0"):
