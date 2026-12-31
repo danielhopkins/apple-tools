@@ -158,7 +158,7 @@ final class Vault: ObservableObject {
     ///
     /// ⚠️ NO `-quiet` on the calls that must work. It silences stderr too, and
     /// the log then said "hdiutil attach failed: " and stopped.
-    nonisolated private static func hdiutil(_ arguments: [String], key: String?,
+    nonisolated static func hdiutil(_ arguments: [String], key: String?,
                                             timeout: TimeInterval = Paths.hdiutilTimeout) throws {
         let result = Child.run(Paths.hdiutil, arguments, timeout: timeout,
                                input: key.map { Data($0.utf8) })

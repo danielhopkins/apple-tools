@@ -528,25 +528,36 @@ temporary folder.
 
 1. Take the ingest lock. Leave WAL mode, which puts the whole log into the one
    file and is refused while another program has it open. Lock the database.
-2. Write `index.moving`. Check the free disk space. Make and mount the image.
-3. Copy the file into the vault as `lab-index.db.incoming`.
-4. Check the copy: every byte, `integrity_check`, the rows of every table.
-5. Give it its real name, flush it to the disk, and record that it is done.
-6. Delete the plain file, then `index.moving`.
+2. Make and mount the image if there is none. Look what is in the vault.
+3. Write `index.moving`. Copy the file into the vault as
+   `lab-index.db.incoming`.
+4. Close the vault, flush every file of the image, and open it again with the
+   stored key.
+5. Read the copy back: every byte, `integrity_check`, the rows of every table.
+6. Give it its real name, flush again, and write `done` into `index.moving`.
+7. Delete the plain file, then `index.moving`.
 
-- 🛑 **A failure before step 5 leaves the plain index in use.** The window says
+- 🛑 **Only step 5 of the same run permits the delete.** A path can name the bare
+  folder under the mount point, a mounted image can have lost its key, and a
+  record can be from a run that ended badly. `index.moving` says which file to
+  use, and never which one to delete.
+- 🛑 **Every decision about the vault is made with the volume held open**
+  (`holdingVault`). A quit, also of another copy of the app, detaches it at any
+  other moment, and the vault then looks empty.
+- 🛑 **A failure before step 6 leaves the plain index in use.** The window says
   why and that it is not encrypted, and the next launch tries again. While
-  `index.moving` says that the plain file is still the index, it is used even
-  when the image does not mount. In every other case an image that does not
-  mount means that nothing is indexed.
-- **The next launch continues.** A copy that was not finished is deleted and made
-  again. When only the delete was left, and the plain file did not change since,
-  only the delete is done.
+  `index.moving` says `moving`, the plain file is used even when the image does
+  not mount. In every other case an image that does not mount means that nothing
+  is indexed.
+- **The next launch continues.** A copy that was not finished is made again. An
+  exact copy that is there already is proven again, from step 4.
+- 🛑 **`lab-index.db.incoming` can be the only index**, when a power loss kept the
+  delete and lost the new name. It is deleted only while the plain file is there.
+- 🛑 **The key is checked before the vault is closed.** An open image without its
+  key can be read until it is detached, and never again.
 - 🛑 **The vault has an index already: that one stays in use.** The other moves in
   beside it as `lab-index.db.old-<time>`. `apple-index forget` and `purge` delete
   both. An EMPTY index in the vault is replaced.
-- 🛑 **The move holds the volume open**, so a quit cannot detach it half way. The
-  same path would then be an ordinary folder, and the copy one more plain file.
 - ⚠️ **A link is not moved.** Deleting a link leaves the file it points to.
 - ⚠️ **A backup keeps the plain copies it already has.**
 - 🛑 **A new index is made inside the vault, never in plain text.** When

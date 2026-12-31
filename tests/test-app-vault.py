@@ -87,6 +87,7 @@ import Foundation
         case "kill": kill(getpid(), SIGKILL)
         case "unmount": Vault.unmount()
         case "forget": unlink(plain)
+        case "forget-key": Vault.destroyKey()
         case "immutable": chflags(plain, UInt32(UF_IMMUTABLE))
         case "write":
             let result = Child.run(Paths.python, ["-c", \"\"\"
@@ -193,7 +194,11 @@ class Vault(unittest.TestCase):
                                 stdout=subprocess.PIPE)
 
     def finish(self, process):
-        out, _ = process.communicate(timeout=60)
+        try:
+            out, _ = process.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise
         self.assertEqual(process.returncode, 0)
         return json.loads(out)
 
@@ -389,8 +394,8 @@ class Vault(unittest.TestCase):
 
     DONE = {"failure": "", "notice": "", "usable": True}
     #: What the move says before each of its steps, up to the delete.
-    STEPS = ("preparing", "creating the encrypted", "moving", "checking the copy",
-             "putting", "deleting")
+    STEPS = ("preparing", "creating the encrypted", "moving", "opening the vault again",
+             "checking the copy", "putting", "deleting")
 
     def assert_moved(self, records, answer=None):
         self.assertEqual(answer or self.do("prepare", notice=True), self.DONE)
@@ -520,12 +525,11 @@ class Vault(unittest.TestCase):
     def test_a_crash_between_the_name_and_the_record_of_it(self):
         self.make_plain(3)
         self.kill_at("deleting")
-        record = self.at("support/index.moving")
-        with open(record) as f:
-            words = f.read().split()
-        self.assertEqual(words[0], "done")
-        with open(record, "w") as f:
-            f.write(" ".join(["copied"] + words[1:]))
+        with open(self.at("support/index.moving"), "r+") as f:
+            self.assertEqual(f.read(), "done")
+            f.seek(0)
+            f.write("moving")
+            f.truncate()
         self.assert_moved(3)
         self.assertFalse([n for n in os.listdir(self.mount) if ".old-" in n])
 
@@ -543,6 +547,175 @@ class Vault(unittest.TestCase):
         self.make_plain(3)
         self.assert_moved(3, self.do("prepare", notice=True, TEST_AT="checking the copy",
                                      TEST_DO="unmount"))
+
+    # Only a copy that was read back from the closed and opened vault counts.
+
+    def make_two(self):
+        """In the vault 8 rows, 5 of them only in its log. Outside 7 others."""
+        self.make_plain(3)
+        self.leave_a_log(5)
+        self.do("prepare")
+        # The move emptied the log, so put the files in as a writer left them.
+        self.make_plain(3)
+        self.leave_a_log(5)
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(self.inside + suffix):
+                os.remove(self.inside + suffix)
+            shutil.move(self.plain + suffix, self.inside + suffix)
+        self.make_plain(0)
+        with sqlite3.connect(self.plain) as db:
+            self.insert(db, 100, 7)
+        db.close()
+
+    def indexes(self):
+        """The rows of each index in the vault."""
+        return sorted(self.records(os.path.join(self.mount, n)) for n in os.listdir(self.mount)
+                      if n == "lab-index.db" or (".old-" in n and n[-4:] not in ("-wal", "-shm")))
+
+    def detach_loses_nothing(self, step):
+        self.make_two()
+        self.do("prepare", notice=True, TEST_AT=step, TEST_DO="unmount")
+        self.quit()
+        self.assertEqual(self.do("prepare", notice=True), self.DONE)
+        self.assertEqual(self.records(self.inside), 8)
+        self.assertEqual(self.indexes(), [7, 8])
+        self.assert_no_plaintext()
+
+    for _step in STEPS:
+        if not _step.startswith("creating"):
+            locals()["test_a_detach_before_%s_loses_nothing" % _step.replace(" ", "_")] = (
+                lambda self, step=_step: self.detach_loses_nothing(step))
+
+    def test_an_open_vault_without_its_key_takes_nothing_in(self):
+        self.do("prepare")
+        key = self.do("key")["key"]
+        self.make_plain(3)
+        self.do("forget-key")
+        self.assert_still_plain(self.do("prepare", notice=True), "key is gone")
+        self.do("add", "a wrong key")
+        self.assert_still_plain(self.do("prepare", notice=True), "does not open the image")
+        # It was not closed, because nothing could open it again.
+        self.assertTrue(os.path.ismount(self.mount))
+        self.do("forget-key")
+        self.do("add", key)
+        self.assert_moved(3)
+
+    def test_a_key_that_goes_away_during_the_move_stops_it(self):
+        self.make_plain(3)
+        answer = self.do("prepare", notice=True, TEST_AT="opening the vault again",
+                         TEST_DO="forget-key")
+        self.assert_still_plain(answer, "key is gone")
+
+    def test_an_exact_copy_in_an_open_vault_without_its_key_is_not_enough(self):
+        self.make_plain(3)
+        self.kill_at("deleting")
+        self.do("forget-key")
+        self.assertIn("key is gone", self.do("prepare", notice=True)["notice"])
+        self.assertEqual(self.records(self.plain), 3)
+
+    def test_an_open_vault_without_its_image_takes_nothing_in(self):
+        self.do("prepare")
+        self.make_plain(3)
+        os.rename(self.image, self.at("elsewhere"))
+        self.assertIn("image is gone", self.do("prepare", notice=True)["notice"])
+        self.assertEqual(self.records(self.plain), 3)
+        self.assertFalse(os.path.lexists(self.image))
+        os.rename(self.at("elsewhere"), self.image)
+        self.quit()
+        self.assert_moved(3)
+
+    def flush_fails(self, copied):
+        self.make_plain(3)
+        if copied:
+            self.kill_at("deleting")
+        else:
+            os.rename(self.plain, self.at("later"))
+            self.do("prepare")
+            os.rename(self.at("later"), self.plain)
+        self.quit()
+        # A part of the image that cannot be opened to flush it.
+        part = os.path.join(self.image, "unreadable")
+        open(part, "w").close()
+        os.chmod(part, 0)
+        answer = self.do("prepare", notice=True)
+        self.assertTrue(answer["usable"])
+        self.assertIn("cannot flush", answer["notice"])
+        self.assertEqual(self.records(self.plain), 3)
+        os.remove(part)
+        self.assert_moved(3)
+        self.assertEqual(self.indexes(), [3])
+
+    def test_a_flush_that_fails_stops_the_delete(self):
+        self.flush_fails(copied=False)
+
+    def test_a_flush_that_fails_stops_the_delete_that_was_left(self):
+        self.flush_fails(copied=True)
+
+    def lose_the_name(self):
+        """What a power loss can leave: the delete, but not the rename."""
+        self.make_plain(3)
+        self.kill_at("deleting")
+        os.rename(self.inside, self.inside + ".incoming")
+        os.remove(self.plain)
+
+    def test_the_only_copy_is_the_index_whatever_its_name(self):
+        self.lose_the_name()
+        self.assert_moved(3)
+        self.assertEqual(self.indexes(), [3])
+
+    def test_the_only_copy_is_never_deleted(self):
+        self.lose_the_name()
+        with open(self.inside + ".incoming", "r+b") as f:
+            f.write(b"not a database")
+        for word in ("done", "moving"):
+            with self.subTest(word):
+                with open(self.at("support/index.moving"), "w") as f:
+                    f.write(word)
+                self.assertFalse(self.do("prepare")["usable"])
+                self.assertTrue(os.path.exists(self.inside + ".incoming"))
+
+    def test_a_record_of_an_earlier_run_deletes_nothing(self):
+        self.make_two()
+        with open(self.at("support/index.moving"), "w") as f:
+            f.write("done")
+        self.assertEqual(self.do("prepare", notice=True), self.DONE)
+        self.assertEqual(self.indexes(), [7, 8])
+
+    def test_an_empty_index_that_is_open_is_not_replaced(self):
+        self.do("prepare")
+        self.make_plain(3)
+        db = sqlite3.connect(self.inside)
+        db.execute("SELECT COUNT(*) FROM record").fetchone()
+        self.assertIn("another program uses", self.do("prepare", notice=True)["notice"])
+        self.insert(db, 0, 1)
+        db.commit()
+        db.close()
+        self.assertEqual(self.do("prepare", notice=True), self.DONE)
+        self.assertEqual(self.indexes(), [1, 3])
+
+    def test_the_space_is_checked_on_the_disk_of_the_image(self):
+        self.do("prepare")
+        self.quit()
+        small, disk = self.at("small.dmg"), self.at("disk")
+        subprocess.run(["/usr/bin/hdiutil", "create", "-size", "100m", "-fs", "APFS", small],
+                       check=True, capture_output=True)
+        subprocess.run(["/usr/bin/hdiutil", "attach", small, "-nobrowse", "-mountpoint", disk],
+                       check=True, capture_output=True)
+        try:
+            shutil.move(self.image, disk + "/index.sparsebundle")
+            os.symlink(disk + "/index.sparsebundle", self.image)
+            self.make_plain(3)
+            self.assert_still_plain(self.do("prepare", notice=True), "free disk space")
+        finally:
+            self.quit()
+            subprocess.run(["/usr/bin/hdiutil", "detach", disk], check=True, capture_output=True)
+
+    def test_purge_finds_what_is_left_without_an_index(self):
+        for suffix in (".old-1", ".incoming"):
+            open(self.plain + suffix, "w").close()
+        subprocess.run(["/usr/bin/python3", INDEX, "--db", self.plain, "purge", "--yes"],
+                       check=True, stdout=subprocess.DEVNULL, env=self.env)
+        self.assertEqual(os.listdir(self.support), [])
 
     def test_an_index_that_is_deleted_during_the_move_stays_deleted(self):
         self.make_plain(3)

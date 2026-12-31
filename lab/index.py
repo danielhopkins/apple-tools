@@ -343,12 +343,14 @@ def cmd_enable(opts):
 
 
 def older_copies(path):
-    """Indexes the app set aside when it found a second one outside the vault.
+    """What the app moved into the vault and is not the index: a second index
+    it set aside, or a copy that a stopped move left.
 
     🛑 Each one holds as much mail as the index does, so whatever deletes the
     index deletes these. See app/Sources/VaultMove.swift.
     """
-    return glob.glob(glob.escape(path) + ".old-*")
+    return [name for suffix in (".old-*", ".incoming*")
+            for name in glob.glob(glob.escape(path) + suffix)]
 
 
 def cmd_forget(opts):
@@ -3466,7 +3468,7 @@ def cmd_purge(opts):
         return
 
     size = sum(os.path.getsize(t) for t in targets if os.path.exists(t)) / 1e6
-    if not os.path.exists(opts.db):
+    if not any(os.path.exists(t) for t in targets):
         print("nothing to purge at %s" % opts.db)
         return
     if not opts.yes and not confirm(
