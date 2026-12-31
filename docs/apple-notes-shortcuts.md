@@ -12,7 +12,10 @@ express a checklist, cannot delete an attachment, and its only body write is a
 full replace that destroys every attachment and flattens every checklist. See
 [`apple-notes-api.md`](apple-notes-api.md).
 
-Notes' Shortcuts surface has **51 actions**. Read them yourself:
+Notes' Shortcuts surface has **56 actions** on macOS 27.3 (26C5047e), up from
+51 on 27.0. Most of the new ones are for Siri and are gated — see
+[What Siri can reach](#what-siri-can-reach-and-a-shortcut-may-not). Read them
+yourself:
 
 ```bash
 python3 - <<'PY'
@@ -29,6 +32,50 @@ The ones that matter: `Append to Note`, `Create Note` (both take
 `interpretAsMarkdown`), `Append Checklist Item`, `Set Checklist Items Checked`,
 `Delete Checklist Items`, `Add File to Note`, `Delete Attachments`,
 `Add Table to Note`, `Set Paragraph Style`, `Add or Remove Note Lock`.
+⚠️ Only `Append to Note` and `Create Note` are proven: they are the two the
+shipped shortcuts use, through the legacy ids below. Most of the rest are gated.
+
+## What Siri can reach and a shortcut may not
+
+**Measured 2026-11-26 on macOS 27.3 (26C5047e).** macOS 27's Siri drives Notes
+through App Intents. Notes now declares three **assistant-schema** intents —
+`CreateNoteIntent` (`notes.createNote`), `NoteAppendTextIntent`
+(`notes.appendText`) and `UpdateNoteIntent` (`notes.updateNote`) — and a set of
+edit actions. None of them carries bit 4 of `Tools.visibilityFlags` in the
+Shortcuts ToolKit database, the bit that gated Mail
+([`apple-mail-drafts.md`](apple-mail-drafts.md)).
+
+| Action | `visibilityFlags` | Notes |
+|---|---|---|
+| `UpdateNoteIntent` | 3 | schema; takes `target`, `name`, `attachments`, `isPinned`, `folder` — **no body** |
+| `CreateNoteIntent`, `NoteAppendTextIntent` | 2 | schema; Siri's own create and append |
+| `InsertNoteTextLinkAction`, `GetNoteTextSelectionLinkAction`, `ApplyFormattingLinkAction` | 2 | |
+| `ReplaceSelectionLinkAction`, `SetChecklistItemCheckedLinkActionv2`, `DeleteChecklistItemsLinkAction`, `DeleteAttachmentsLinkAction`, `CreateTableLinkAction`, `DeleteTablesLinkAction`, `SetParagraphStyleLinkAction`, `AddLinkAttachmentLinkAction` | 3 | |
+| `AddFileAttachmentLinkAction`, `CreateChecklistItemLinkAction`, `DeleteNotesLinkAction`, `MoveNotesToFolderLinkAction`, `PinNotesLinkAction`, `CreateFolderLinkAction`, tags, rename folder | 15 | bit 4 set |
+| `com.apple.mobilenotes.SharingExtension`, `is.workflow.actions.appendnote` | 15 | the two the shipped shortcuts use |
+
+- 🛑 **`UpdateNoteIntent` does not fix the body-write problem even if it opens.**
+  It has no text parameter. An in-place body edit would need
+  `InsertNoteTextLinkAction` or `ReplaceSelectionLinkAction`, both gated.
+- ⚠️ **For Notes, the gate is not the assistant schema.** In Mail every gated
+  compose action had one. Here most gated actions have none
+  (`SetChecklistItemCheckedLinkActionv2` is `appIntent, toolIntent, batchable`).
+  Join `Tools` to `SystemToolProtocols` on `toolId = rowId` to see them.
+- 🛑 **`shortcuts sign` does not separate them on 27.3.** A one-action shortcut
+  for each watched action signed with exit 0 — flags 2, 3 and 15 alike, and a
+  nonexistent `com.apple.Notes.TotallyFakeIntent` too — and unpacking the archive
+  ([method](apple-mail-drafts.md#reading-a-signed-shortcut-without-installing-it))
+  showed the action still inside. So bit 4 is a change detector here, not a
+  verdict. The real test is import, run against a scratch note, read it back.
+- ⚠️ **The 27.3 ToolKit index has no `AppendToNoteLinkAction` or
+  `CreateNoteLinkAction` row.** That is not breakage: the shipped shortcuts use
+  the legacy ids above, and a create-then-append read-back passed on 27.3 with
+  the checklist intact.
+
+`util/check-notes-intents` re-checks all of this in one command, in the same
+shape as `util/check-mail-intents`: exit 0 if a watched action gains bit 4 or
+Notes' action list moves from the 56 above, 1 if unchanged, 3 if the index is
+not yet rebuilt after an OS update.
 
 ## What it buys, measured
 
@@ -303,3 +350,11 @@ anywhere in the five-action append.
   CLI's reader still lists them. Whether it ever settles is untested.
 - Whether `Add File to Note` avoids the AppleScript double-insert, and whether
   `Delete Attachments` works at all, are both untested.
+- 🛑 **An append to a note whose title Markdown rewrote hung, on 27.3.** A note
+  created with the old `__claude_notes_test__` prefix is stored titled
+  `claude_notes_test …` (the underscores became bold). `append` passed its own
+  live-and-unique title check, then `shortcuts run` blocked for over 90 s and
+  wrote nothing; no picker window was visible. A note with a plain title
+  appended in seconds. Which name the filter compared, and whether a prompt
+  was waiting off screen, are unmeasured. This is the one known case where the
+  guard passed and the write still blocked — always run `append` with a timeout.

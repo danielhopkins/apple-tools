@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Report whether Notes' edit App Intents have changed since macOS 27.3.
+
+`apple notes` writes through two legacy Shortcuts actions
+(`com.apple.mobilenotes.SharingExtension` for create,
+`is.workflow.actions.appendnote` for append). Notes declares many more App
+Intents, and the ones that matter here would edit a note without the AppleScript
+body write that destroys attachments and checklists — `UpdateNoteIntent`,
+`InsertNoteTextLinkAction`, `SetChecklistItemCheckedLinkActionv2` and the rest
+of WATCHED below. This checks two things, so a macOS update that opens one up is
+a one-command discovery:
+
+1. **The Shortcuts ToolKit flags** for each watched action, read from
+   `~/Library/Shortcuts/ToolKit/Tools-active` — the same column
+   `util/check-mail-intents` reads. Bit 4 is the one that was the gate for Mail.
+2. **Notes.app's own action list**, read from `Metadata.appintents`, against the
+   56 it declared on macOS 27.3 (26C5047e). A new or removed action is reported.
+
+⚠️ **On macOS 27.3 the bit-4 rule is unconfirmed for Notes.** `shortcuts sign`
+signed every watched action, including ones with flags 2 and 3 and a nonexistent
+identifier, and the signed archive still carried the action. Signing does not
+separate them, so the flags are reported as a change detector, not as proof that
+an action can run. A positive result means "worth re-testing by hand", never
+"it works": the test is import, then `shortcuts run` against a scratch note, then
+read the note back. See docs/apple-notes-shortcuts.md.
+
+⚠️ This reads only. It never writes either database, and it never signs, imports
+or runs a shortcut.
+
+⚠️ An OS upgrade wipes and rebuilds the ToolKit database, and the rebuild is not
+instant. An empty table is reported as `indexEmpty` (exit 3), not as "unchanged".
+Launching Shortcuts once (`open -g -j -a Shortcuts`) repopulates it.
+
+Exit status
+-----------
+    0   something changed — a watched action gained bit 4, or Notes' action list moved
+    1   nothing changed
+    2   could not read a database
+    3   the ToolKit database is present but not populated — verdict unknown
+
+Usage
+-----
+    ./util/check-notes-intents
+    ./util/check-notes-intents --json
+"""
+
+import glob
+import json
+import os
+import sqlite3
+import sys
+
+SIGNABLE_BIT = 4
+
+TOOLKIT = os.path.expanduser("~/Library/Shortcuts/ToolKit")
+NOTES_METADATA = ("/System/Applications/Notes.app/Contents/Resources/"
+                  "Metadata.appintents/extract.actionsdata")
+
+# The actions that would let `apple notes` edit a note in place. Flags measured
+# on macOS 27.3 (26C5047e), 2026-11-26. None has bit 4.
+WATCHED = {
+    "UpdateNoteIntent": 3,                     # notes.updateNote: name, attachments, pin, folder
+    "NoteAppendTextIntent": 2,                 # notes.appendText: Siri's append
+    "CreateNoteIntent": 2,                     # notes.createNote: Siri's create
+    "InsertNoteTextLinkAction": 2,             # insert text at a position
+    "ReplaceSelectionLinkAction": 3,
+    "GetNoteTextSelectionLinkAction": 2,
+    "ApplyFormattingLinkAction": 2,
+    "SetChecklistItemCheckedLinkActionv2": 3,
+    "DeleteChecklistItemsLinkAction": 3,
+    "DeleteAttachmentsLinkAction": 3,
+    "CreateTableLinkAction": 3,
+    "DeleteTablesLinkAction": 3,
+    "SetParagraphStyleLinkAction": 3,
+    "AddLinkAttachmentLinkAction": 3,
+}
+
+# Every action Notes.app declared on macOS 27.3 (26C5047e).
+BASELINE_ACTIONS = {
+    "AddFileAttachmentLinkAction", "AddLinkAttachmentLinkAction",
+    "AddOrRemoveNoteLockLinkAction", "AddTagsToNotesLinkAction",
+    "AppendToNoteLinkAction", "ApplyFormattingLinkAction",
+    "ApplyHighlightColorLinkAction", "ChangeFolderSettingLinkAction",
+    "ChangeSettingLinkAction", "ChangeTagSelectionIntent",
+    "CloseAppLocationLinkAction", "CloseNoteLinkAction",
+    "CreateChecklistItemLinkAction", "CreateFolderLinkAction",
+    "CreateNoteIntent", "CreateNoteLinkAction", "CreateTableLinkAction",
+    "CreateTagLinkAction", "DeleteAttachmentsLinkAction",
+    "DeleteChecklistItemsLinkAction", "DeleteFoldersLinkAction",
+    "DeleteNotesLinkAction", "DeleteTablesLinkAction", "DeleteTagsLinkAction",
+    "GenerateFallbackPDF", "GetLinkedNotesLinkAction",
+    "GetNoteTextSelectionLinkAction", "InsertAllMentionLinkAction",
+    "InsertMentionLinkAction", "InsertNoteLinkLinkAction",
+    "InsertNoteTextLinkAction", "MoveNotesToFolderLinkAction",
+    "NoteAppendTextIntent", "OpenAccountLinkAction", "OpenAppLocationLinkAction",
+    "OpenAttachmentLinkAction", "OpenChecklistItemLinkAction",
+    "OpenFolderLinkAction", "OpenNoteLinkAction", "OpenTableLinkAction",
+    "OpenTagLinkAction", "OpenTopLevelFolderLinkAction", "PinNotesLinkAction",
+    "RemoveNoteLinkLinkAction", "RemoveTagsFromNotesLinkAction",
+    "RenameFolderLinkAction", "RenameTagLinkAction",
+    "ReplaceSelectionLinkAction", "SetAttachmentSizeLinkAction",
+    "SetChecklistItemCheckedLinkActionv2", "SetParagraphStyleLinkAction",
+    "ShowNotesAppSearchResultsLinkAction", "ShowQuickNoteIntent",
+    "StartRecordingLinkAction", "StopRecordingLinkAction", "UpdateNoteIntent",
+}
+
+
+def database_path():
+    active = os.path.join(TOOLKIT, "Tools-active")
+    if os.path.exists(active):
+        return os.path.realpath(active)
+    candidates = sorted(glob.glob(os.path.join(TOOLKIT, "Tools-prod.*.sqlite")))
+    return candidates[-1] if candidates else None
+
+
+def read_tools(path):
+    # Read-only, and never immutable=1: an immutable open skips the write-ahead
+    # log and reports stale rows.
+    uri = "file:" + path.replace("?", "%3f").replace("#", "%23") + "?mode=ro"
+    with sqlite3.connect(uri, uri=True) as conn:
+        total = conn.execute("SELECT count(*) FROM Tools").fetchone()[0]
+        rows = conn.execute(
+            "SELECT t.id, t.visibilityFlags, "
+            "       (SELECT group_concat(p.identifier, ', ') "
+            "          FROM SystemToolProtocols p WHERE p.toolId = t.rowId) "
+            "FROM Tools t WHERE t.id LIKE 'com.apple.Notes.%'"
+        ).fetchall()
+    found = {tool_id[len("com.apple.Notes."):]: (vf, protocols or "")
+             for tool_id, vf, protocols in rows}
+    out = []
+    for name, baseline_vf in sorted(WATCHED.items()):
+        vf, protocols = found.get(name, (None, ""))
+        out.append({
+            "id": "com.apple.Notes." + name,
+            "visibility_flags": vf,
+            "baseline_visibility_flags": baseline_vf,
+            "flags_changed": vf != baseline_vf,
+            "signable_bit": bool(vf is not None and vf & SIGNABLE_BIT),
+            "assistant_schema": "appIntentSchema." in protocols,
+        })
+    return out, total
+
+
+def read_bundle_actions():
+    with open(NOTES_METADATA, "rb") as handle:
+        data = json.loads(handle.read())
+    return set((data.get("actions") or {}).keys())
+
+
+def main():
+    as_json = "--json" in sys.argv[1:]
+
+    def fail(message):
+        print(json.dumps({"error": message}) if as_json else f"error: {message}",
+              file=sys.stderr)
+        return 2
+
+    path = database_path()
+    if not path or not os.path.exists(path):
+        return fail(f"no Shortcuts ToolKit database under {TOOLKIT}")
+    try:
+        tools, total = read_tools(path)
+    except sqlite3.Error as exc:
+        return fail(f"could not read {path}: {exc}")
+    try:
+        actions = read_bundle_actions()
+    except (OSError, ValueError) as exc:
+        return fail(f"could not read {NOTES_METADATA}: {exc}")
+
+    added = sorted(actions - BASELINE_ACTIONS)
+    removed = sorted(BASELINE_ACTIONS - actions)
+    opened = [t for t in tools if t["signable_bit"]]
+    moved = [t for t in tools if t["flags_changed"]]
+    empty = total == 0 or all(t["visibility_flags"] is None for t in tools)
+    changed = bool(opened or added or removed)
+
+    if as_json:
+        print(json.dumps({
+            "database": path, "total_tools": total, "index_populated": not empty,
+            "bundle_actions": len(actions), "added_actions": added,
+            "removed_actions": removed, "opened": opened, "flags_moved": moved,
+            "changed": changed, "tools": tools}, indent=2))
+        if empty:
+            return 3
+        return 0 if changed else 1
+
+    print(f"database: {path}")
+    print(f"Notes.app: {len(actions)} actions (baseline {len(BASELINE_ACTIONS)})\n")
+    for name in added:
+        print(f"  + new action     {name}")
+    for name in removed:
+        print(f"  - removed action {name}")
+    if added or removed:
+        print()
+
+    if empty:
+        print(f"ToolKit index not populated ({total} tools, no Notes actions) — "
+              "verdict on the flags unknown.")
+        print("Repopulate it with `open -g -j -a Shortcuts`, wait a minute, "
+              "then re-run.")
+        return 3
+
+    width = max(len(t["id"]) for t in tools)
+    for tool in tools:
+        vf = "missing" if tool["visibility_flags"] is None else tool["visibility_flags"]
+        was = f" (was {tool['baseline_visibility_flags']})" if tool["flags_changed"] else ""
+        mark = "BIT 4" if tool["signable_bit"] else "gated"
+        schema = "schema" if tool["assistant_schema"] else "      "
+        print(f"  {tool['id']:<{width}}  visibility={vf:<3}{was}  {schema}  {mark}")
+    print()
+
+    if changed:
+        print("CHANGED — re-test by hand before trusting it:")
+        for tool in opened:
+            print(f"  {tool['id']} now has bit 4 "
+                  f"(visibilityFlags={tool['visibility_flags']})")
+        if added or removed:
+            print("  Notes' action list moved; update BASELINE_ACTIONS and "
+                  "docs/apple-notes-shortcuts.md.")
+        print("Signing proves nothing here. Import, run against a scratch note, "
+              "read it back.")
+        return 0
+
+    if moved:
+        print("Flags moved without gaining bit 4; update WATCHED if that holds.")
+    print("unchanged — no watched Notes edit action has bit 4, and the action "
+          "list matches 27.3.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

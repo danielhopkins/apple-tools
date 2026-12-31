@@ -177,6 +177,8 @@ test:
 	@# Which copy of a tool bin/apple runs, and that a stopped tool leaves no
 	@# child behind. Stubs only: it asks for no permission.
 	/usr/bin/python3 tests/test-access.py
+	@# util/intelligence-graph against a synthetic store in a temporary home.
+	/usr/bin/python3 tests/test-intelligence-graph.py
 	@# The app's vault at launch, with real images and a keychain file of its
 	@# own in a temporary folder. It cannot reach the user's index or key.
 	/usr/bin/python3 tests/test-app-vault.py
