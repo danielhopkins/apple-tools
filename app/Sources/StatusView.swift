@@ -1114,8 +1114,13 @@ struct IndexSize: View {
 
                          🛑 While it is mounted, any program running as you \
                          can read it. That is the same exposure the plain \
-                         file always had, now limited to the hours the app is \
-                         open. It protects the file at rest — in a backup, on \
+                         file always had, now limited to the time the image is \
+                         mounted. A normal quit closes it. It can stay mounted \
+                         after a crash, a forced quit, or a quit that could not \
+                         close it, for example because another program used the \
+                         index. A later quit or a restart then closes it.
+
+                         It protects the file at rest — in a backup, on \
                          a stolen disk, in Time Machine — not from software \
                          running as you right now.
 
