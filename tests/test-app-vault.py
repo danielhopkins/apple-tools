@@ -651,6 +651,17 @@ class Vault(unittest.TestCase):
     def test_a_flush_that_fails_stops_the_delete_that_was_left(self):
         self.flush_fails(copied=True)
 
+    def test_a_vault_that_does_not_close_cleanly_stops_the_delete(self):
+        self.make_plain(3)
+        half = self.hdiutil('/usr/bin/hdiutil "$@"; code=$?\n'
+                            '[ "$1" = detach ] && { echo "still attached" >&2; exit 1; }\n'
+                            'exit $code')
+        half["TEST_HDIUTIL_TIMEOUT"] = "60"
+        self.assert_still_plain(self.do("prepare", notice=True, **half), "still attached")
+        # The vault is open again all the same.
+        self.assertTrue(os.path.ismount(self.mount))
+        self.assert_moved(3)
+
     def lose_the_name(self):
         """What a power loss can leave: the delete, but not the rename."""
         self.make_plain(3)

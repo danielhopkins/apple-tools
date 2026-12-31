@@ -321,11 +321,10 @@ extension Vault {
     /// read until it is detached, and never again.
     nonisolated private static func reopen() throws {
         try checkKey()
-        try detach()
-        let flushed = Result { try flushImage() }
-        // Whatever the flush said, the index in the vault is needed.
-        try mount()
-        try flushed.get()
+        let closed = Result { try detach(); try flushImage() }
+        // Whatever that said, the index in the vault is needed.
+        if !mountedNow() { try mount() }
+        try closed.get()
     }
 
     /// ⚠️ `hdiutil` checks the key before it finds that a mounted image is busy
@@ -344,12 +343,14 @@ extension Vault {
 
     /// `unmount`, for a caller that must know. Spotlight can hold a new volume
     /// for a moment.
+    ///
+    /// ⚠️ An error with the volume gone is still an error: the image can be
+    /// attached without it, and then nothing was closed.
     nonisolated private static func detach() throws {
-        var attempts = 0
-        while mountedNow() {
-            do { try hdiutil(["detach", mountPoint.path], key: nil) } catch {
-                attempts += 1
-                guard attempts < 5 else { throw error }
+        guard mountedNow() else { return }
+        for attempt in 1...5 {
+            do { return try hdiutil(["detach", mountPoint.path], key: nil) } catch {
+                guard attempt < 5, mountedNow() else { throw error }
                 Thread.sleep(forTimeInterval: 1)
             }
         }
