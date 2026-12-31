@@ -30,17 +30,41 @@ cask "apple-tools-app" do
   uninstall launchctl: "com.boulderhopkins.apple-index",
             quit:      "com.boulderhopkins.apple-tools"
 
-  # 🛑 `zap` DELETES THE INDEX AND ITS KEY. The index holds the decoded
-  # plaintext of every email; leaving an encrypted image and a Keychain key
-  # behind after an uninstall is worse than deleting them.
-  zap delete: "~/Library/Preferences/com.boulderhopkins.apple-tools.plist",
+  # 🛑 `zap` REMOVES THE INDEX, NOT ITS KEY. The index holds the decoded
+  # plaintext of every email. The key stays in the login Keychain, and it opens
+  # the image in the Trash, or any backup of it. An old plain lab-index.db stays
+  # readable in the Trash until you empty it.
+  #
+  # After the uninstall, you can delete the key. Without it, nobody can open the
+  # index again, also not from the Trash or from a backup:
+  #
+  #   security delete-generic-password -s com.boulderhopkins.apple-tools.index -a index-vault
+  #
+  # `zap` KEEPS files.json, people.json, plugins.json and the folders plugins,
+  # health and shopping. They hold settings and data of the user, and the
+  # apple-tools formula uses them too, also without the app. model.json also
+  # stays. It is the model that the user chose.
+  zap delete: [
+        "~/Library/Application Support/apple-tools/index.sock",
+        "~/Library/Application Support/apple-tools/lab-index.db.lock",
+        "~/Library/Application Support/apple-tools/tools.sock",
+        "~/Library/Application Support/apple-tools/vault.lock",
+        "~/Library/Preferences/com.boulderhopkins.apple-tools.plist",
+      ],
       trash:  [
         "~/Library/Application Support/apple-tools/app-diagnostics.json",
         "~/Library/Application Support/apple-tools/app-grants.json",
         "~/Library/Application Support/apple-tools/app-login-item.json",
         "~/Library/Application Support/apple-tools/app-state.json",
+        "~/Library/Application Support/apple-tools/daemon.log",
+        "~/Library/Application Support/apple-tools/index.creating",
+        "~/Library/Application Support/apple-tools/index.moving",
+        "~/Library/Application Support/apple-tools/index.new.sparsebundle",
         "~/Library/Application Support/apple-tools/index.sparsebundle",
         "~/Library/Application Support/apple-tools/lab-index.db",
+        "~/Library/Application Support/apple-tools/lab-index.db-journal",
+        "~/Library/Application Support/apple-tools/lab-index.db-shm",
+        "~/Library/Application Support/apple-tools/lab-index.db-wal",
         "~/Library/Application Support/apple-tools/logs",
       ]
 
@@ -69,5 +93,19 @@ cask "apple-tools-app" do
     disk image that only this app mounts, and it is readable by anything running
     as you WHILE THE APP IS OPEN. "Delete the Index" in the window removes it
     and its key.
+
+    `brew uninstall --zap` removes the index but keeps its key. After it, check
+    that the index is not still mounted:
+
+      mount | grep apple-tools/mnt
+
+    If that prints a line, your mail is still readable there. Detach it:
+
+      hdiutil detach "$HOME/Library/Application Support/apple-tools/mnt"
+
+    Only after the uninstall, you can also delete the key. Without it, nobody can
+    open the index again, also not from the Trash or from a backup:
+
+      security delete-generic-password -s com.boulderhopkins.apple-tools.index -a index-vault
   EOS
 end

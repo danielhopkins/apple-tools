@@ -78,7 +78,8 @@ class AppleTools < Formula
         apple-index refresh
 
       🛑 That index is NOT encrypted unless you also install the app, which
-      moves it into an AES-256 disk image keyed to your Keychain:
+      moves it into an AES-256 disk image when you first open it. The key is in
+      your Keychain:
         brew install --cask danielhopkins/formulae/apple-tools-app
       The app also refreshes the index on its own, every five minutes. Without
       it, `apple-index refresh` is a job you run by hand.
