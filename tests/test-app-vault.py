@@ -1253,6 +1253,17 @@ class Vault(unittest.TestCase):
         self.assertEqual(self.do("key")["key"], "")
         self.assertFalse(os.path.lexists(self.image))
 
+    def test_erase_without_a_lock_file_does_not_blame_another_copy(self):
+        self.do("prepare")
+        self.quit()
+        os.remove(self.at("support/vault.lock"))
+        os.mkdir(self.at("support/vault.lock"))
+        said = self.do("erase")["failure"]
+        self.assertIn("Is a directory", said)
+        self.assertIn("files of the index are still there", said)
+        self.assertNotIn("copy can", said)
+        self.assertTrue(os.path.isdir(self.image))
+
     def test_erase_with_a_detach_that_hangs_does_not_blame_another_process(self):
         self.do("prepare")
         said = self.do("erase", TEST_UNMOUNT_TIMEOUT="3", **self.hdiutil("sleep 300"))["failure"]

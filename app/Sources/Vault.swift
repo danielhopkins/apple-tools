@@ -358,7 +358,8 @@ final class Vault: ObservableObject {
         } catch where !entered {
             // ⚠️ Not "the key is deleted": a copy that makes a vault adds a new one.
             throw Failure("\(error). The old key is deleted, but the files of the index "
-                          + "are still there, and the other copy can have made a new key. "
+                          + "are still there"
+                          + (error is Busy ? ", and the other copy can have made a new key. " : ". ")
                           + "Quit every copy of AppleTools, open it, and use "
                           + "\u{201c}Delete the Index\u{2026}\u{201d} again.")
         }
