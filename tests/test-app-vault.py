@@ -116,7 +116,8 @@ import Foundation
         case "forget-key":
             Vault.destroyKey()
         case "erase":
-            do { try Vault.erase(patience: 2); answer = ["failure": ""] }
+            let wait = TimeInterval(Paths.env["TEST_WAIT"] ?? "60")!
+            do { try Vault.erase(wait: wait, patience: 2); answer = ["failure": ""] }
             catch { answer = ["failure": "\(error)"] }
         case "indexer":
             // Every way into the indexer, first before the launch is over.
@@ -1001,6 +1002,27 @@ class Vault(unittest.TestCase):
             self.assertFalse(os.path.lexists(path), path)
         self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
         self.assertNotIn(self.do("key")["key"], ("", key))
+
+    def test_erase_waits_for_another_copy_but_not_for_ever(self):
+        self.do("prepare")
+        self.quit()
+        with open(self.at("support/vault.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            started = time.time()
+            said = self.do("erase", TEST_WAIT="1")["failure"]
+            self.assertLess(time.time() - started, 20)
+            self.assertIn("another copy of AppleTools", said)
+            self.assertIn("files of the index are still there", said)
+            # The key goes at once, whoever has the lock.
+            self.assertEqual(self.do("key")["key"], "")
+            self.assertTrue(os.path.isdir(self.image))
+            # The other copy makes a key while this one waits.
+            waiting = self.start("erase")
+            time.sleep(1)
+            self.do("add", "a key of the other copy")
+        self.assertEqual(self.finish(waiting), {"failure": ""})
+        self.assertEqual(self.do("key")["key"], "")
+        self.assertFalse(os.path.lexists(self.image))
 
     def test_erase_keeps_an_image_that_is_in_use(self):
         self.do("prepare")

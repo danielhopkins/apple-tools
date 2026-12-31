@@ -247,8 +247,29 @@ final class Vault: ObservableObject {
     ///
     /// 🛑 A MOUNTED IMAGE IS NOT DELETED. Its files would go while a process
     /// still reads and writes them, and it would stay mounted with no file.
-    nonisolated static func erase(patience: TimeInterval = 10) throws {
+    ///
+    /// 🛑 UNDER `vault.lock`, like the launch: another copy of the app could move
+    /// an index in, or make a new vault, while this one deletes. It waits for
+    /// `wait` seconds and then says what is left.
+    nonisolated static func erase(wait: TimeInterval = 30, patience: TimeInterval = 10,
+                                  log: (String) -> Void = { _ in }) throws {
         destroyKey()
+        var entered = false
+        do {
+            try whileLocked(wait: wait, log: log) {
+                entered = true
+                // The copy that had the lock can have made a new key.
+                destroyKey()
+                try eraseFiles(patience: patience)
+            }
+        } catch where !entered {
+            throw Failure("the key is deleted, but the files of the index are still there: "
+                          + "\(error). Quit every copy of AppleTools, open it, and use "
+                          + "\u{201c}Delete the Index\u{2026}\u{201d} again.")
+        }
+    }
+
+    nonisolated private static func eraseFiles(patience: TimeInterval) throws {
         // ⚠️ The search endpoint was only just told to stop.
         let deadline = Date().addingTimeInterval(patience)
         while mountedNow() {
