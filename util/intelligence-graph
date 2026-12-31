@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Read Apple's own on-device knowledge graph, and compare it with ours.
+
+macOS builds a graph of people, places and organizations in
+~/Library/IntelligencePlatform, with the daemon `knowledgeconstructiond`
+(`man 8 knowledgeconstructiond`). Nothing documents it. Eighth Rank's write-up
+(https://8rank.ai/game/apple-intelligence-personal-knowledge-graph, 2026-10-28)
+is the first public map of it; docs/prior-art.md holds what we learned about
+the format.
+
+This file opens every database READ-ONLY and changes nothing. It is not a
+source for apple-index. It exists so anyone can compare Apple's guesses with
+their own Contacts, and so a macOS update that changes the store is one command
+to see.
+
+Usage
+-----
+  util/intelligence-graph                 # counts only, no names (default)
+  util/intelligence-graph summary --json
+  util/intelligence-graph people [--json] [--source photos] [--tag friend]
+  util/intelligence-graph compare [--json]   # Apple's guesses vs Contacts vs us
+  util/intelligence-graph check           # exit 0 if the store's shape changed
+
+`people` and `compare` print NAMES from the user's own data, and `summary`
+prints counts of it. They stay in the terminal. 🛑 Never paste their output
+anywhere that leaves the machine, this repo included. `check` prints only the
+store's shape.
+
+What the store holds (measured on macOS 27.3)
+---------------------------------------------
+  graph.db  stable_graph    triples: subject, predicate, object, plus
+                            relationshipId (an edge with its own fields),
+                            sources (a bitmask, SOURCE_BITS below) and
+                            confidence. The PS1 ("instance of") row of an
+                            entity carries the OR of every source.
+  ontology.db               labels for the PS* predicates and SB*/CS* classes.
+  Artifacts/entityTagging/entityTagging.db
+                            one row per person, 17 relationship scores from
+                            0 to 1. `mdid` is the graph's subject id.
+
+The source bits are inferred, not documented: each bit appears on exactly one
+kind of PS102 ("same as") identifier, which names the app it came from.
+
+Exit codes
+----------
+  summary / people / compare : 0, or 2 if the store cannot be read (Full Disk
+                               Access for the calling terminal is the usual
+                               cause; run `apple status`).
+  check                      : 1 = the shape matches what this file expects,
+                               0 = something changed (read the output, then
+                               update this file and docs/prior-art.md),
+                               2 = unreadable. Same convention as the other
+                               util/ probes.
+"""
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from collections import Counter, defaultdict
+
+STORE = os.path.expanduser("~/Library/IntelligencePlatform")
+GRAPH = os.path.join(STORE, "graph.db")
+ONTOLOGY = os.path.join(STORE, "ontology.db")
+TAGGING = os.path.join(STORE, "Artifacts/entityTagging/entityTagging.db")
+
+# bit -> (name, the PS102 identifier prefix that carries it)
+SOURCE_BITS = {
+    1: ("contacts", "cnContact"),
+    2: ("app_person", "inPerson"),        # INPerson donated through App Intents
+    32: ("photos", "phPerson"),           # a Photos face cluster
+    256: ("calendar", "ekEvent"),         # an event attendee
+    2048: ("siri_suggestions", "sgEvent"),  # an event Siri Suggestions found in mail
+    8192: ("family_sharing", "faFamilyCircle"),
+    32768: ("installed_apps", "lsBundleRecord"),
+    1048576: ("app_group", "inGroup"),    # INGroup: a group conversation an app donated
+}
+
+TAGS = ["mother", "father", "parent", "sister", "brother", "sibling", "family",
+        "friend", "familyAndFriends", "partner", "coworker", "alumni", "child",
+        "son", "daughter", "myself", "unknown"]
+
+EXPECTED = {
+    "stable_graph": ["subject", "predicate", "relationshipId",
+                     "relationshipPredicate", "object", "sources", "confidence",
+                     "sourceDuplicates", "timestamp"],
+    "entity_tagging": ["mdid"] + TAGS + ["eventid"],
+    "classes": 181,
+    "predicates": 278,
+}
+
+# Contacts relation labels, grouped the way Apple's tag columns group them.
+FAMILY_LABELS = {
+    "family", "sibling", "brother", "sister", "parent", "mother", "father",
+    "child", "son", "daughter", "spouse", "husband", "wife", "partner",
+    "cousin", "aunt", "uncle", "niece", "nephew", "grandparent", "grandmother",
+    "grandfather", "grandchild", "grandson", "granddaughter",
+}
+
+THRESHOLD = 0.5
+
+
+def connect(path):
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con.execute("PRAGMA query_only = 1")
+    return con
+
+
+def sources_of(mask):
+    return [name for bit, (name, _) in SOURCE_BITS.items() if mask & bit]
+
+
+def clean_label(label):
+    # Contacts stores built-in labels as _$!<Mother>!$_
+    if label.startswith("_$!<") and label.endswith(">!$_"):
+        label = label[4:-4]
+    return label.lower()
+
+
+def columns(con, table):
+    return [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+
+
+# --------------------------------------------------------------------------
+# reading the graph
+
+
+def load_people(g):
+    """Every SB104 (person) entity, with its name, sources and Contacts ids."""
+    people = {}
+    for subject, mask in g.execute(
+            "SELECT subject, sources FROM stable_graph "
+            "WHERE predicate='PS1' AND object='SB104'"):
+        people[subject] = {"mdid": str(subject), "name": None, "sources": mask,
+                           "contacts": [], "photos": 0, "current_user": False}
+
+    names = {}
+    for subject, name, conf in g.execute(
+            "SELECT subject, object, confidence FROM stable_graph "
+            "WHERE predicate='PS33'"):
+        if subject in people and conf > names.get(subject, (None, -1))[1]:
+            names[subject] = (name, conf)
+    for subject, (name, _) in names.items():
+        people[subject]["name"] = name
+
+    for subject, ident in g.execute(
+            "SELECT subject, object FROM stable_graph WHERE predicate='PS102'"):
+        p = people.get(subject)
+        if p is None:
+            continue
+        if ident.startswith("cnContact:"):
+            p["contacts"].append(ident[len("cnContact:"):])
+        elif ident.startswith("phPerson:"):
+            p["photos"] += 1
+
+    for (subject,) in g.execute(
+            "SELECT subject FROM stable_graph WHERE predicate='nm_isCurrentUser'"):
+        if subject in people:
+            people[subject]["current_user"] = True
+    return people
+
+
+def load_relations(g, me):
+    """Contacts relations in the graph, as seen from the current user.
+
+    PS598 ("has association") edges come only from Contacts (source bit 1 on
+    every row measured). Each edge is a relationshipId with a
+    nm_personIdentifier (md:<subject>) and a nm_unlocalizedRelationshipLabel.
+    `mine` are the labels on the user's own card; `theirs` are labels on
+    other cards that name the user.
+    """
+    edges = defaultdict(dict)
+    for subject, rid, field, value in g.execute(
+            "SELECT subject, relationshipId, relationshipPredicate, object "
+            "FROM stable_graph WHERE predicate='PS598'"):
+        e = edges[(subject, rid)]
+        e["subject"] = subject
+        if field == "nm_personIdentifier" and value.startswith("md:"):
+            e["other"] = int(value[3:])
+        elif field == "nm_unlocalizedRelationshipLabel":
+            e["label"] = clean_label(value)
+
+    mine, theirs = defaultdict(set), defaultdict(set)
+    for e in edges.values():
+        if "other" not in e or "label" not in e:
+            continue
+        if e["subject"] == me:
+            mine[e["other"]].add(e["label"])
+        elif e["other"] == me:
+            theirs[e["subject"]].add(e["label"])
+    return mine, theirs, len(edges)
+
+
+def load_tags(path):
+    t = connect(path)
+    rows = {}
+    cols = columns(t, "entity_tagging")
+    for row in t.execute("SELECT * FROM entity_tagging"):
+        r = dict(zip(cols, row))
+        rows[int(r["mdid"])] = {k: r[k] for k in TAGS if k in r}
+    return rows, cols
+
+
+def load_ours():
+    """The apple-index people directory, keyed by Contacts id. Optional."""
+    try:
+        out = subprocess.run(["apple-index", "people"], capture_output=True,
+                             text=True, timeout=120, check=True).stdout
+        report = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    ours = {}
+    for p in report.get("directory", []) + report.get("people", []):
+        pid = p.get("id") or ""
+        if pid.endswith(":ABPerson"):
+            ours[pid] = {"days": p.get("days", 0),
+                         "channels": p.get("channels", {})}
+    return ours
+
+
+def strong_tags(tags):
+    return sorted((k for k, v in tags.items()
+                   if v >= THRESHOLD and k not in ("familyAndFriends", "myself")),
+                  key=lambda k: -tags[k])
+
+
+# --------------------------------------------------------------------------
+# commands
+
+
+def cmd_summary(args):
+    g, o = connect(GRAPH), connect(ONTOLOGY)
+    people = load_people(g)
+    tags, _ = load_tags(TAGGING)
+    me = next((s for s, p in people.items() if p["current_user"]), None)
+    mine, theirs, n_edges = load_relations(g, me)
+
+    mix = Counter("+".join(sources_of(p["sources"])) or "none"
+                  for p in people.values())
+    single = Counter()
+    for p in people.values():
+        for s in sources_of(p["sources"]):
+            single[s] += 1
+    classes = Counter(r[0] for r in g.execute(
+        "SELECT object FROM stable_graph WHERE predicate='PS1'"))
+    labels = dict(o.execute("SELECT id, label FROM class"))
+
+    out = {
+        "store": STORE,
+        "rows": {
+            "stable_graph": g.execute("SELECT count(*) FROM stable_graph").fetchone()[0],
+            "expired_stable_graph": g.execute(
+                "SELECT count(*) FROM expired_stable_graph").fetchone()[0],
+            "event_graph": g.execute("SELECT count(*) FROM event_graph").fetchone()[0],
+            "embeddings": g.execute("SELECT count(*) FROM embeddings").fetchone()[0],
+        },
+        "ontology": {
+            "classes": o.execute("SELECT count(*) FROM class").fetchone()[0],
+            "predicates": o.execute("SELECT count(*) FROM predicate").fetchone()[0],
+        },
+        "entities": {labels.get(c, c): n for c, n in classes.most_common(8)},
+        "people": {
+            "total": len(people),
+            "named": sum(1 for p in people.values() if p["name"]),
+            "with_contact_card": sum(1 for p in people.values() if p["contacts"]),
+            "by_source": dict(single.most_common()),
+            "source_mix": dict(mix.most_common(10)),
+        },
+        "contacts_relations": {
+            "edges": n_edges,
+            "on_my_card": sum(len(v) for v in mine.values()),
+            "naming_me": sum(len(v) for v in theirs.values()),
+        },
+        "tagging": {
+            "rows": len(tags),
+            "joined_to_a_person": sum(1 for m in tags if m in people),
+            "columns": {k: {"nonzero": sum(1 for t in tags.values() if t.get(k, 0) > 0),
+                            f">={THRESHOLD}": sum(1 for t in tags.values()
+                                                  if t.get(k, 0) >= THRESHOLD)}
+                        for k in TAGS},
+        },
+    }
+    if args.json:
+        json.dump(out, sys.stdout, indent=2)
+        print()
+        return 0
+
+    r, p = out["rows"], out["people"]
+    print(f"store       {STORE}")
+    print(f"graph       {r['stable_graph']:,} rows, {r['expired_stable_graph']:,} expired, "
+          f"{r['embeddings']} embeddings")
+    print(f"ontology    {out['ontology']['classes']} classes, "
+          f"{out['ontology']['predicates']} predicates")
+    print("entities    " + ", ".join(f"{k} {v:,}" for k, v in out["entities"].items()))
+    print(f"people      {p['total']:,} ({p['named']:,} named, "
+          f"{p['with_contact_card']:,} with a Contacts card)")
+    for s, n in p["by_source"].items():
+        print(f"  from {s:<18} {n:>6,}")
+    print("  most common mixes:")
+    for s, n in p["source_mix"].items():
+        print(f"    {s:<34} {n:>6,}")
+    c = out["contacts_relations"]
+    print(f"relations   {c['edges']:,} Contacts relations; {c['on_my_card']} on my card, "
+          f"{c['naming_me']} naming me")
+    print(f"tagging     {out['tagging']['rows']:,} rows, "
+          f"{out['tagging']['joined_to_a_person']:,} join to a person")
+    for k, v in out["tagging"]["columns"].items():
+        print(f"  {k:<18} nonzero {v['nonzero']:>5,}   >={THRESHOLD} {v[f'>={THRESHOLD}']:>5,}")
+    return 0
+
+
+def build_rows(want_ours):
+    g = connect(GRAPH)
+    people = load_people(g)
+    tags, _ = load_tags(TAGGING)
+    me = next((s for s, p in people.items() if p["current_user"]), None)
+    mine, theirs, _ = load_relations(g, me)
+    ours = load_ours() if want_ours else None
+
+    rows = []
+    for s, p in people.items():
+        t = tags.get(s, {})
+        our = None
+        if ours is not None:
+            hits = [ours[c] for c in p["contacts"] if c in ours]
+            if hits:
+                our = max(hits, key=lambda h: h["days"])
+        rows.append({
+            "mdid": p["mdid"],
+            "name": p["name"],
+            "me": p["current_user"],
+            "sources": sources_of(p["sources"]),
+            "contacts": p["contacts"],
+            "photos_clusters": p["photos"],
+            "apple_tags": {k: round(v, 3) for k, v in t.items() if v > 0},
+            "apple_strong": strong_tags(t),
+            "my_card_says": sorted(mine.get(s, ())),
+            "their_card_says": sorted(theirs.get(s, ())),
+            "ours": our,
+        })
+    return rows, ours is not None
+
+
+def cmd_people(args):
+    rows, _ = build_rows(want_ours=True)
+    if args.source:
+        rows = [r for r in rows if args.source in r["sources"]]
+    if args.tag:
+        rows = [r for r in rows if r["apple_tags"].get(args.tag, 0) >= THRESHOLD]
+    rows.sort(key=lambda r: (-(r["ours"] or {}).get("days", 0), r["name"] or "~"))
+    if args.json:
+        json.dump(rows, sys.stdout, indent=2, ensure_ascii=False)
+        print()
+        return 0
+    for r in rows:
+        days = (r["ours"] or {}).get("days")
+        print(f"{(r['name'] or '(no name)')[:30]:<30} "
+              f"{'+'.join(r['sources'])[:26]:<26} "
+              f"{','.join(r['apple_strong'])[:24]:<24} "
+              f"{','.join(r['my_card_says'])[:18]:<18} "
+              f"{'' if days is None else days:>6}")
+    print(f"{len(rows):,} people. Columns: name, Apple sources, Apple's tags "
+          f">={THRESHOLD}, my card's relation, days in apple-index.", file=sys.stderr)
+    return 0
+
+
+def cmd_compare(args):
+    rows, have_ours = build_rows(want_ours=True)
+
+    def family(labels):
+        return any(l in FAMILY_LABELS for l in labels)
+
+    def apple_family(r):
+        t = r["apple_tags"]
+        return any(t.get(k, 0) >= THRESHOLD for k in
+                   ("family", "parent", "sibling", "child", "partner", "mother",
+                    "father", "sister", "brother", "son", "daughter"))
+
+    labelled = [r for r in rows if r["my_card_says"]]
+    fam_card = [r for r in labelled if family(r["my_card_says"])]
+    fam_apple = [r for r in rows if apple_family(r)]
+    agree = [r for r in fam_card if apple_family(r)]
+    apple_only = [r for r in fam_apple if not family(r["my_card_says"])]
+    card_only = [r for r in fam_card if not apple_family(r)]
+
+    # Does Apple's "friend" / "coworker" track how much we see of someone?
+    def days(r):
+        return (r["ours"] or {}).get("days", 0)
+
+    by_tag = {}
+    for tag in ("family", "friend", "coworker", "partner", "familyAndFriends"):
+        tagged = [r for r in rows if r["apple_tags"].get(tag, 0) >= THRESHOLD]
+        seen = sorted(days(r) for r in tagged)
+        by_tag[tag] = {
+            "people": len(tagged),
+            "in_apple_index": sum(1 for r in tagged if r["ours"]),
+            "median_days": seen[len(seen) // 2] if seen else 0,
+        }
+
+    # The people we see most: what does Apple call them?
+    top = sorted((r for r in rows if r["ours"] and not r["me"]),
+                 key=lambda r: -days(r))[:args.top]
+
+    out = {
+        "have_apple_index": have_ours,
+        "family": {
+            "my_card_labels_family": len(fam_card),
+            "apple_tags_family": len(fam_apple),
+            "both": len(agree),
+            "apple_only": [r["name"] for r in apple_only],
+            "card_only": [{"name": r["name"], "card": r["my_card_says"],
+                           "apple": r["apple_tags"]} for r in card_only],
+        },
+        "by_tag": by_tag,
+        "top_by_days": [{"name": r["name"], "days": days(r),
+                         "apple": r["apple_strong"], "card": r["my_card_says"],
+                         "sources": r["sources"]} for r in top],
+    }
+    if args.json:
+        json.dump(out, sys.stdout, indent=2, ensure_ascii=False)
+        print()
+        return 0
+
+    f = out["family"]
+    print(f"Family: my card labels {f['my_card_labels_family']}, Apple tags "
+          f"{f['apple_tags_family']}, both {f['both']}.")
+    print(f"  Apple calls family, my card does not ({len(f['apple_only'])}):")
+    for n in f["apple_only"]:
+        print(f"    {n}")
+    print(f"  My card calls family, Apple does not ({len(f['card_only'])}):")
+    for c in f["card_only"]:
+        best = max(c["apple"].items(), key=lambda kv: kv[1], default=("-", 0))
+        print(f"    {(c['name'] or '?')[:30]:<30} card={','.join(c['card']):<16} "
+              f"apple best={best[0]} {best[1]:.2f}")
+    print("\nApple's tags against apple-index (days seen):")
+    for tag, v in by_tag.items():
+        print(f"  {tag:<17} {v['people']:>4} people, {v['in_apple_index']:>4} in apple-index, "
+              f"median {v['median_days']} days")
+    print(f"\nThe {args.top} people apple-index sees most, and what Apple calls them:")
+    for r in out["top_by_days"]:
+        print(f"  {(r['name'] or '?')[:28]:<28} {r['days']:>5}d  "
+              f"apple={','.join(r['apple']) or '-':<22} card={','.join(r['card']) or '-'}")
+    return 0
+
+
+def cmd_check(_args):
+    g, o = connect(GRAPH), connect(ONTOLOGY)
+    t = connect(TAGGING)
+    changes = []
+    if columns(g, "stable_graph") != EXPECTED["stable_graph"]:
+        changes.append(f"stable_graph columns: {columns(g, 'stable_graph')}")
+    if columns(t, "entity_tagging") != EXPECTED["entity_tagging"]:
+        changes.append(f"entity_tagging columns: {columns(t, 'entity_tagging')}")
+    nc = o.execute("SELECT count(*) FROM class").fetchone()[0]
+    npred = o.execute("SELECT count(*) FROM predicate").fetchone()[0]
+    if nc != EXPECTED["classes"]:
+        changes.append(f"classes: {nc}, expected {EXPECTED['classes']}")
+    if npred != EXPECTED["predicates"]:
+        changes.append(f"predicates: {npred}, expected {EXPECTED['predicates']}")
+    known = {bit for bit in SOURCE_BITS}
+    seen = 0
+    for (mask,) in g.execute("SELECT DISTINCT sources FROM stable_graph"):
+        seen |= mask
+    unknown = [b for b in range(64) if seen & (1 << b) and (1 << b) not in known]
+    if unknown:
+        changes.append(f"source bits not in SOURCE_BITS: {[1 << b for b in unknown]}")
+    if not changes:
+        print("unchanged: the store matches what util/intelligence-graph expects")
+        return 1
+    print("CHANGED:")
+    for c in changes:
+        print(f"  {c}")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("summary")
+    s.add_argument("--json", action="store_true")
+    p = sub.add_parser("people")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--source", choices=[n for n, _ in SOURCE_BITS.values()])
+    p.add_argument("--tag", choices=TAGS)
+    c = sub.add_parser("compare")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--top", type=int, default=25)
+    sub.add_parser("check")
+    args = ap.parse_args()
+    if args.cmd is None:
+        args.cmd, args.json = "summary", False
+    try:
+        return {"summary": cmd_summary, "people": cmd_people,
+                "compare": cmd_compare, "check": cmd_check}[args.cmd](args)
+    except (FileNotFoundError, sqlite3.Error) as e:
+        print(f"cannot read the store: {e}", file=sys.stderr)
+        print("Full Disk Access for this terminal is the usual cause: run `apple status`.",
+              file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

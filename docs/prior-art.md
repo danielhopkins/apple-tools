@@ -1608,3 +1608,88 @@ grep -ci 'fts' timeline/schema.sql                                      # 0 unti
 grep -n 'TODO: WIP' timeline/interactive.go                             # still no way in?
 grep -n '^MODEL' tlzapp/python/server/server.py                         # still SigLIP2?
 ```
+
+## Apple's own knowledge graph — the one already on the disk
+
+**Measured 2026-11-25 on macOS 27.3.** Prompted by Eighth Rank's
+[*Anatomy of Apple's Personal Knowledge Graph*](https://8rank.ai/game/apple-intelligence-personal-knowledge-graph)
+(Dario Pasquini and Michał Bazyli, 2026-10-28, tested on macOS 26.6.2). Their
+companion dashboard is [8rank/iKnow](https://github.com/8rank/iKnow); the forensic
+side is [iLEAPP](https://github.com/abrignoni/iLEAPP). We had not known about any
+of it: nothing in this repo named the store before this section.
+
+🛑 **This is not a peer project, it is a store** — the same kind of thing as
+`chat.db` or the Photos library — and it already claims to know how people are
+related to the user. `util/intelligence-graph` reads it; `check` is the tripwire
+for a macOS update. This section describes Apple's software only: counts and
+comparisons from a real store are personal data and stay out of this repo.
+
+### What it is
+
+- **`knowledgeconstructiond`** (`man 8 knowledgeconstructiond`) builds it, with
+  `intelligenceplatformd`. **`~/Library/IntelligencePlatform`** holds plain
+  SQLite under the calling terminal's **Full Disk Access**, like Mail and
+  Messages — so it fits the local-only rule and needs no new grant.
+- **`graph.db` → `stable_graph`** is a triple store: `subject` (an integer id),
+  `predicate`, `object`, plus `relationshipId` / `relationshipPredicate` so an
+  edge can carry its own fields, `sources` (a bitmask) and `confidence`.
+  `expired_stable_graph` holds retracted rows.
+- **`ontology.db`** labels the codes: **181 classes, 278 predicates**, exactly
+  the article's numbers. `SB104` person, `SB10` organization, `SB152` place,
+  `PS33` name, `PS102` "same as", `PS598` "has association".
+- **`Artifacts/entityTagging/entityTagging.db`** is one row per person with 17
+  relationship scores (`mother` … `unknown`). `mdid` is the graph's `subject`.
+  `myself` ≥ 0.5 marks the user, the same answer `apple-index people` needs six
+  rules for.
+- **`sources` is a bitmask, inferred, not documented.** Each bit appears on
+  exactly one kind of `PS102` identifier: `1` cnContact, `2` inPerson (App
+  Intents), `32` phPerson (a Photos face cluster), `256` ekEvent, `2048` sgEvent
+  (Siri Suggestions), `8192` faFamilyCircle, `32768` lsBundleRecord (installed
+  apps), `1048576` inGroup (App Intents group). The `PS1` row of an entity
+  carries the OR of all of them.
+
+### Where its people come from
+
+- 🛑 **No source bit stands for Mail or Messages.** People come from Contacts,
+  Photos face clusters, calendar attendees and the other sources above, so the
+  graph does not replace `apple-index people`, which reads mail.
+- **A person can have no name**: an unnamed face cluster is still a person row.
+- **The graph does not search content.** `embeddings` is used to match records,
+  not to retrieve them. `apple-index` and this store answer different questions
+  and do not compete.
+
+### What its relationships are worth
+
+- **A `PS598` relation is a copy of a Contacts relation** (source bit 1). The
+  graph adds nothing there; `apple contacts relations` already reads the same
+  facts with the names resolved.
+- 🛑 **The guesses are in `entityTagging`, and the gendered columns are not
+  guesses.** `mother = father = parent / 2`, `sister = brother = sibling / 2`
+  and `son = daughter = child / 2`. Apple computes three neutral scores and
+  halves them, so no gendered column can pass 0.5. `0.25` is a default, not
+  evidence.
+- **`coworker` means "attends calendar events with you"**, not a shared employer.
+
+### What we take from it
+
+- **A hint, not a source.** Apple's family tags are at most a prompt for "add a
+  relation to this card", and `myself` is a free cross-check on `people --me`.
+  None of it is good enough to write a relation on its own, and `apple-index`
+  should not ingest it.
+- **The format is private and versioned by Apple.** The article was written on
+  26.6.2; this is 27.3 and the schema matched. Run `util/intelligence-graph
+  check` after every macOS update: it exits 0 if the columns, the ontology size
+  or the set of source bits changed.
+- 🛑 **`people` and `compare` print names, and `summary` prints counts of the
+  user's own data.** They are terminal tools, like `apple-index people`; their
+  output never leaves the machine.
+
+### Refreshing this section
+
+```
+util/intelligence-graph check              # 1 = unchanged, 0 = changed
+util/intelligence-graph summary --json     # counts, no names; keep them local
+util/intelligence-graph compare            # tags vs Contacts, prints names
+man 8 knowledgeconstructiond
+gh api repos/8rank/iKnow --jq '"\(.pushed_at[0:10]) ★\(.stargazers_count)"'
+```
