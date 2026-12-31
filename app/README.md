@@ -555,6 +555,9 @@ temporary folder.
   delete and lost the new name. It is deleted only while the plain file is there.
 - 🛑 **The key is checked before the vault is closed.** An open image without its
   key can be read until it is detached, and never again.
+- 🛑 **"Delete the Index" is advice only when nothing is left to delete by
+  mistake**: the open vault holds no index and no copy, or its key is gone and
+  there is no plain file. A vault that did not open again says so instead.
 - 🛑 **The vault has an index already: that one stays in use.** The other moves in
   beside it as `lab-index.db.old-<time>`. `apple-index forget` and `purge` delete
   both. An EMPTY index in the vault is replaced.

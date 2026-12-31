@@ -149,6 +149,8 @@ extension Vault {
             if beside { try remove(moving.path) } else { try record("moving") }
             try removeDatabase(incoming)
             try checkSpace(for: Int64(info.st_size))
+            // `reopen` asks again. Here it saves a copy that could not be used.
+            try checkKey()
             log("moving \(rows["record"] ?? 0) records into the encrypted vault…")
             let to = openat(volume, incoming.lastPathComponent,
                             O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0o600)
@@ -323,7 +325,13 @@ extension Vault {
         try checkKey()
         let closed = Result { try detach(); try flushImage() }
         // Whatever that said, the index in the vault is needed.
-        if !mountedNow() { try mount() }
+        let deadline = Date().addingTimeInterval(5)
+        while !mountedNow() {
+            do { try mount() } catch {
+                guard Date() < deadline else { throw error }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
         try closed.get()
     }
 

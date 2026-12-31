@@ -202,10 +202,14 @@ final class Vault: ObservableObject {
 
     nonisolated static func mount() throws {
         guard let key = try Paths.vaultKey.read() else {
+            // 🛑 "Delete the Index" deletes the plain file too, so it is no
+            // advice while that one is there.
+            let plain = Paths.plainDatabase
             throw Failure("the vault key is gone from the Keychain. The index "
-                          + "cannot be opened, which is what deleting the key "
-                          + "is for. To start again, use \u{201c}Delete the "
-                          + "Index\u{2026}\u{201d}.")
+                          + "in the vault cannot be opened, which is what deleting "
+                          + "the key is for. " + (try isAbsent(plain)
+                          ? "To start again, use \u{201c}Delete the Index\u{2026}\u{201d}."
+                          : "An index that is NOT encrypted is still at \(plain.path)."))
         }
         try FileManager.default.createDirectory(at: mountPoint,
                                                 withIntermediateDirectories: true)
@@ -316,6 +320,10 @@ extension Vault {
             throw failure.reason
         } catch {
             guard try !isAbsent(Paths.plainDatabase) else { throw error }
+            // The move closed the vault, and its index is not the plain one.
+            if try !isAbsent(image), !mountedNow(), !plainIsStillTheIndex() {
+                throw try Paths.vaultKey.read() == nil ? error : stillClosed("\(error)")
+            }
             let reason = "\(error)"
             return "An index that is NOT encrypted is still at \(Paths.plainDatabase.path). "
                 + "It could not move into the vault: \(reason)"
@@ -324,6 +332,11 @@ extension Vault {
     }
 
     private struct NotOpen: Error { let reason: Error }
+
+    nonisolated private static func stillClosed(_ reason: String) -> Failure {
+        Failure("the vault did not open again: \(reason)" + (reason.hasSuffix(".") ? "" : ".")
+                + " Nothing is lost. The next launch tries again.")
+    }
 
     /// 🛑 ONE COPY OF THE APP AT A TIME. Two copies at once both found no index
     /// and both made one. Everything `prepare` looks at, it looks at after it
@@ -362,6 +375,15 @@ extension Vault {
         }
         if try !isAbsent(database) {
             throw Failure("\(database.path) is a link to a file that is not there")
+        }
+        // 🛑 "DELETED" ONLY WHEN THE OPEN VAULT SHOWS IT. The text sends the user
+        // to a button that deletes everything there is.
+        guard mountedNow() else { throw stillClosed("it is not mounted") }
+        let copies = try FileManager.default.contentsOfDirectory(atPath: mountPoint.path)
+            .filter { $0.hasPrefix("lab-index.db.old-") || $0.hasPrefix("lab-index.db.incoming") }
+        guard copies.isEmpty else {
+            throw Failure("the vault has no index, but it has a copy of one: "
+                          + copies.sorted().joined(separator: ", "))
         }
         // The user deleted the index from a terminal, and only the user brings
         // it back: this app would index everything again at once.

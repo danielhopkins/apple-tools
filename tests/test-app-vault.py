@@ -313,6 +313,7 @@ class Vault(unittest.TestCase):
         self.assertIn(said, answer["failure"])
         self.assertNotIn("WARNING", answer["failure"])
         self.assertNotIn("next launch", answer["failure"])
+        self.assertNotIn("Delete the Index", answer["failure"])
         self.assertEqual(self.do("database")["path"], self.inside)
         self.assertEqual(self.records(self.plain), 3)
 
@@ -662,6 +663,51 @@ class Vault(unittest.TestCase):
         self.assertTrue(os.path.ismount(self.mount))
         self.assert_moved(3)
 
+    def closed_for_good(self, times):
+        """After a detach, `attach` fails this many times."""
+        return dict(self.hdiutil(
+            'left="%s"\n'
+            'if [ "$1" = attach ] && [ -s "$left" ]; then\n'
+            '  sed -i "" 1d "$left"; echo "attach failed - Resource busy" >&2; exit 1\n'
+            'fi\n'
+            '[ "$1" = detach ] && yes | head -%d > "$left"\n'
+            'exec /usr/bin/hdiutil "$@"' % (self.at("left"), times)), TEST_HDIUTIL_TIMEOUT="60")
+
+    def assert_closed_and_nothing_lost(self, plain):
+        answer = self.do("prepare", **self.closed_for_good(1000))
+        self.assertFalse(answer["usable"])
+        for said in ("did not open again", "Resource busy", "Nothing is lost", "next launch"):
+            self.assertIn(said, answer["failure"])
+        self.assertNotIn("elete", answer["failure"])
+        self.assertFalse(os.path.ismount(self.mount))
+        self.assertEqual(self.records(self.plain), plain)
+
+    def test_a_vault_that_stays_closed_is_not_a_deleted_index(self):
+        self.make_two()
+        self.assert_closed_and_nothing_lost(plain=7)
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.indexes(), [7, 8])
+
+    def test_a_vault_that_stays_closed_before_the_last_delete(self):
+        self.make_plain(3)
+        self.kill_at("deleting")
+        self.assert_closed_and_nothing_lost(plain=3)
+        self.assert_moved(3)
+        self.assertEqual(self.indexes(), [3])
+
+    def test_a_vault_that_opens_at_the_second_try(self):
+        self.make_plain(3)
+        self.assert_moved(3, self.do("prepare", notice=True, **self.closed_for_good(1)))
+
+    def test_an_answer_about_the_key_that_nobody_knows_stops_before_the_copy(self):
+        self.make_plain(3)
+        odd = dict(self.hdiutil('[ "$1" = imageinfo ] && { echo "odd" >&2; exit 1; }\n'
+                                'exec /usr/bin/hdiutil "$@"'), TEST_HDIUTIL_TIMEOUT="60")
+        # It would be killed at the copy.
+        self.assert_still_plain(self.do("prepare", notice=True, TEST_AT="moving",
+                                        TEST_DO="kill", **odd), "odd")
+        self.assert_moved(3)
+
     def lose_the_name(self):
         """What a power loss can leave: the delete, but not the rename."""
         self.make_plain(3)
@@ -682,7 +728,9 @@ class Vault(unittest.TestCase):
             with self.subTest(word):
                 with open(self.at("support/index.moving"), "w") as f:
                     f.write(word)
-                self.assertFalse(self.do("prepare")["usable"])
+                answer = self.do("prepare")
+                self.assertFalse(answer["usable"])
+                self.assertNotIn("Delete the Index", answer["failure"])
                 self.assertTrue(os.path.exists(self.inside + ".incoming"))
 
     def test_a_record_of_an_earlier_run_deletes_nothing(self):
