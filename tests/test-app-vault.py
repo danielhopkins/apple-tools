@@ -1069,6 +1069,23 @@ class Vault(unittest.TestCase):
         self.assert_nothing_made(self.do("prepare"), "deleted from the vault")
         self.assertFalse(os.path.exists(self.inside))
 
+    def test_an_index_in_the_bare_mount_point_is_not_the_index(self):
+        self.make_plain(3)
+        os.mkdir(self.mount)
+        shutil.copy(self.plain, self.inside)
+        self.assertEqual(self.do("database")["path"], self.plain)
+        os.rename(self.plain, self.at("later"))
+        os.remove(self.inside)
+        self.do("prepare")
+        self.quit()
+        shutil.copy(self.at("later"), self.inside)
+        self.assertFalse(os.path.exists(self.do("database")["path"]))
+        answer = self.do("prepare", **self.hdiutil("exit 1"))
+        self.assertFalse(answer["usable"])
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.do("database")["path"], self.inside)
+        self.assertEqual(self.records(self.inside), 0)
+
     def test_a_file_in_the_bare_mount_point_is_not_a_mounted_vault(self):
         self.do("prepare")
         self.quit()

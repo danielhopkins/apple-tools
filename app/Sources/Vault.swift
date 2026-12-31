@@ -63,10 +63,15 @@ final class Vault: ObservableObject {
     /// ⚠️ Except while a move into the vault is not finished. The plain file is
     /// then the only index, and `index.moving` says so.
     nonisolated static var database: URL {
-        if FileManager.default.fileExists(atPath: databaseInVault.path) { return databaseInVault }
+        let found = FileManager.default.fileExists(atPath: databaseInVault.path)
+        let mounted = mountedNow()
+        if found, mounted { return databaseInVault }
         if plainIsStillTheIndex() { return Paths.plainDatabase }
         let noImage = (try? isAbsent(image)) ?? false
-        return noImage || mountedNow() ? Paths.plainDatabase : databaseInVault
+        if noImage || mounted { return Paths.plainDatabase }
+        // 🛑 A file at this path without the volume is not the index. It is a
+        // plain file in the bare folder, so name one that is not there.
+        return found ? mountPoint.appendingPathComponent("vault-is-not-open.db") : databaseInVault
     }
 
     /// Present from the moment the app starts to make a NEW vault until the
