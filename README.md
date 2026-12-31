@@ -270,8 +270,9 @@ runs inside a terminal should set `APPLE_TOOLS_NONINTERACTIVE=1`; it wins over
 
 ⚠️ **Automation is not covered.** Writing a contact's note goes through
 Contacts.app and needs Automation → Contacts. That write can still open a window
-and wait on it, whatever the setting says. With the app installed, the grant it
-needs is AppleTools', so the first note write may ask once more.
+and wait on it, whatever the setting says. With the app installed, macOS probably
+wants that grant for AppleTools, so the first note write may ask once more. That
+is not measured.
 
 This also needs the usage description (`NSContactsUsageDescription` and
 friends) to be in the binary. A CLI has no bundle, so `Package.swift` embeds a
