@@ -1,8 +1,8 @@
 class AppleTools < Formula
   desc "Local CLIs for Notes, Mail, Messages, Phone, Maps, Reminders, Calendar, Contacts"
   homepage "https://github.com/danielhopkins/apple-tools"
-  url "https://github.com/danielhopkins/apple-tools/releases/download/v26.1230.0/apple-tools-26.1230.0.tar.gz"
-  sha256 "86c73d9ab0d12d10dc06fc5a8e573b5b8c0bbb0e638b058d44c490f558a6c4bd"
+  url "https://github.com/danielhopkins/apple-tools/releases/download/v26.1230.1/apple-tools-26.1230.1.tar.gz"
+  sha256 "0817449f27d80b75aee519116107ac1664ff0828fa0d95fe5ea6b55f0b8f49cc"
   license "MIT"
 
   depends_on :macos
@@ -99,20 +99,28 @@ class AppleTools < Formula
 
         brew uninstall reminders-cli && brew link apple-tools
 
-      Each tool needs a one-time macOS permission grant, prompted on first run
-      from a terminal. Run these once and approve each dialog:
+      Reminders, Calendar and Contacts each need a macOS permission, and it works
+      from any terminal.
 
-        reminders show-lists       # Reminders access
-        apple-calendar calendars   # Calendar access
-        apple-contacts list        # Contacts access
+      With the app installed (see above), `apple reminders`, `apple calendar` and
+      `apple contacts` run the copies inside the app and use its permissions.
+      Look for AppleTools in System Settings. An upgrade keeps them. Update the
+      app together with this formula:
+        brew upgrade --cask apple-tools-app
 
-        apple-mail compose --help  # no grant needed, but composing needs
-                                   # Automation -> Mail on first real use
+      Without the app, and for the bare commands `reminders`, `apple-calendar`
+      and `apple-contacts`, the permission belongs to the installed file. Expect
+      every upgrade of this formula to ask again. Run these at the Mac and
+      approve each window:
+        reminders request-access
+        apple-calendar request-access
+        apple-contacts request-access
 
-      reminders, apple-calendar and apple-contacts hold their own grants rather
-      than borrowing the terminal's, so they work from any terminal and appear
-      in System Settings under their own names. Upgrading this formula
-      occasionally asks for a grant again; that is expected, not a fault.
+      Without a permission these three stop with exit code 77. They do not open
+      a window when stdin is not a terminal, or when an agent or a script sets
+      APPLE_TOOLS_NONINTERACTIVE=1.
+
+      apple-mail composing needs Automation -> Mail on first real use.
 
       apple-notes, apple-mail, apple-messages, apple-phone and apple-maps read
       Apple's SQLite stores directly, which requires Full Disk Access for your
