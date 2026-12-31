@@ -206,28 +206,33 @@ public final class Reminders {
             unless: status == .fullAccess || status == .authorized)
     }
 
-    public static func requestAccess() -> (Bool, Error?) {
+    /// Returns when Reminders can be read, and exits 77 when it cannot.
+    /// `explicit` is `request-access`; see `AccessPrompt`.
+    public static func requireAccess(explicit: Bool = false) {
         claimOwnTCCIdentity()
 
-        let semaphore = DispatchSemaphore(value: 0)
-        var grantedAccess = false
-        var returnError: Error? = nil
-        if #available(macOS 14.0, *) {
-            Store.requestFullAccessToReminders { granted, error in
-                grantedAccess = granted
-                returnError = error
-                semaphore.signal()
-            }
-        } else {
-            Store.requestAccess(to: .reminder) { granted, error in
-                grantedAccess = granted
-                returnError = error
-                semaphore.signal()
-            }
+        switch EKEventStore.authorizationStatus(for: .reminder) {
+        case .fullAccess, .authorized:
+            return
+        case .denied, .writeOnly:
+            AccessPrompt.stop(
+                "Reminders access is off. macOS will not ask again, so turn it on in:\n"
+                + AccessPrompt.settings("Reminders"))
+        case .restricted:
+            AccessPrompt.stop("Reminders access is restricted by a device policy.")
+        case .notDetermined:
+            break
+        @unknown default:
+            break
         }
 
-        semaphore.wait()
-        return (grantedAccess, returnError)
+        AccessPrompt.require("Reminders", explicit: explicit) { answer in
+            if #available(macOS 14.0, *) {
+                Store.requestFullAccessToReminders(completion: answer)
+            } else {
+                Store.requestAccess(to: .reminder, completion: answer)
+            }
+        }
     }
 
     func getListNames() -> [String] {

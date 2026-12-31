@@ -9,7 +9,7 @@ import ImageIO
 import TCCResponsibility
 
 private let store = CNContactStore()
-private let settingsPath = "System Settings → Privacy & Security → Contacts"
+private let settingsPath = AccessPrompt.settings("Contacts")
 
 // MARK: - Access
 
@@ -30,9 +30,10 @@ func claimOwnTCCIdentity() {
         unless: CNContactStore.authorizationStatus(for: .contacts) == .authorized)
 }
 
-/// Prompts for (or confirms) Contacts access. Called inside each command so
-/// `--help` works without a grant.
-func requireContactsAccess() throws {
+/// Returns when Contacts can be read, and exits 77 when it cannot. Called inside
+/// each command so `--help` works without a grant. `explicit` is
+/// `request-access`; see `AccessPrompt`.
+func requireContactsAccess(explicit: Bool = false) throws {
     claimOwnTCCIdentity()
 
     // macOS only shows a dialog while the status is notDetermined; once it is
@@ -42,11 +43,11 @@ func requireContactsAccess() throws {
     case .authorized:
         return
     case .denied:
-        throw ValidationError(
+        AccessPrompt.stop(
             "contacts access was denied. macOS will not prompt again — re-enable it in:\n"
             + settingsPath)
     case .restricted:
-        throw ValidationError(
+        AccessPrompt.stop(
             "contacts access is restricted by a device policy or parental controls.")
     case .notDetermined:
         break
@@ -54,19 +55,8 @@ func requireContactsAccess() throws {
         break
     }
 
-    let semaphore = DispatchSemaphore(value: 0)
-    var granted = false
-    var failure: Error?
-    store.requestAccess(for: .contacts) { ok, error in
-        granted = ok
-        failure = error
-        semaphore.signal()
-    }
-    semaphore.wait()
-
-    guard granted else {
-        let detail = failure.map { ": \($0.localizedDescription)" } ?? ""
-        throw ValidationError("contacts access was not granted\(detail)\nGrant it in \(settingsPath).")
+    AccessPrompt.require("Contacts", explicit: explicit) {
+        store.requestAccess(for: .contacts, completionHandler: $0)
     }
 }
 
@@ -973,7 +963,7 @@ struct AppleContacts: ParsableCommand {
         subcommands: [Search.self, Get.self, List.self, Add.self, Edit.self, Move.self,
                       Delete.self, Export.self, Groups.self,
                       Relations.self, Link.self, Unlink.self, Deceased.self,
-                      Containers.self, Status.self],
+                      Containers.self, Status.self, RequestAccess.self],
         defaultSubcommand: Search.self)
 
     static func plainText(_ contacts: [ContactInfo]) -> String { plain(contacts) }
@@ -1136,6 +1126,16 @@ struct Containers: ParsableCommand {
     }
 }
 
+struct RequestAccess: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Ask macOS for Contacts permission. Opens a window a person must answer")
+
+    func run() throws {
+        try requireContactsAccess(explicit: true)
+        print("Contacts access: granted")
+    }
+}
+
 struct Status: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Report Contacts permission state without requesting it")
@@ -1155,7 +1155,7 @@ struct Status: ParsableCommand {
             case .denied:        return ("denied", false, "Re-enable in \(settingsPath).")
             case .restricted:    return ("restricted", false, "Blocked by device policy.")
             case .notDetermined: return ("notDetermined", false,
-                "Run any command from a terminal to trigger the permission prompt.")
+                AccessPrompt.howToAsk)
             @unknown default:    return ("unknown", false, nil)
             }
         }()

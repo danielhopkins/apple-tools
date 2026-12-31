@@ -810,11 +810,18 @@ grant works from any terminal, `terminal` means it may not.
   before reporting success, so trust the result rather than re-checking yourself.
 
 Reminders, Calendar and Contacts hold their **own** grants, independent of the
-terminal — they re-execute themselves so macOS attributes the request to the
-binary rather than to whatever launched it. So look for `apple-contacts` in the
-System Settings pane, not the user's terminal app, and never suggest switching
-terminals to fix one of those three. A `brew upgrade` sometimes asks for the
-grant again — treat that as normal, not as something broken.
+terminal — they re-execute themselves so macOS does not attribute the request to
+whatever launched them. So look for `AppleTools` in the System Settings pane when
+that app is installed, or else for the tool's own name (`apple-contacts`), not
+the user's terminal app, and never suggest switching terminals to fix one of
+those three. Without the app, a `brew upgrade` asks for the grant again — treat
+that as normal, not as something broken.
+
+**Exit 77 from one of those three means it has no permission.** With no terminal
+on stdin it does not open the permission window, so do not retry. The error names
+a `request-access` command that does open it; run that only when the user is at
+the Mac and asks for it. Set `APPLE_TOOLS_NONINTERACTIVE=1` to be sure that
+nothing asks.
 
 Notes (Full Disk Access) and Mail (Automation) are the exceptions: those two are
 still granted to the calling terminal.

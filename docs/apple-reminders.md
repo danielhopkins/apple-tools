@@ -23,7 +23,12 @@ apple reminders complete LIST INDEX
 apple reminders uncomplete LIST INDEX
 apple reminders delete LIST INDEX
 apple reminders new-list NAME
+apple reminders status [--json]               # report permission state, never prompts
+apple reminders request-access                # ask for the permission; a person must answer
 ```
+
+No permission exits **77**, at once when no person seems to be there.
+`request-access` opens the window that asks. See [Permissions](../README.md#permissions).
 
 `--due-date` takes natural language: `today`, `tomorrow 9am`, `next friday`,
 `2026-12-25`. `--format json` still works as a synonym for `--json`.

@@ -1,5 +1,4 @@
 import AppleToolsStyle
-import Darwin
 import Foundation
 import RemindersLibrary
 
@@ -24,21 +23,11 @@ private let wantsInfoOnly = CommandLine.arguments.dropFirst().contains {
 if let help = HelpColor.requested(root: CLI.self, arguments: CommandLine.arguments) {
     print(help)
     exit(0)
-} else if wantsInfoOnly {
-    CLI.main()
 } else {
-    switch Reminders.requestAccess() {
-    case (true, _):
-        CLI.main()
-    case (false, let error):
-        FileHandle.standardError.write(
-            Data("error: you need to grant reminders access\n".utf8))
-        if let error {
-            FileHandle.standardError.write(
-                Data("error: \(error.localizedDescription)\n".utf8))
-        }
-        FileHandle.standardError.write(
-            Data("Grant it in System Settings → Privacy & Security → Reminders.\n".utf8))
-        exit(1)
+    // `request-access` asks for itself, on its own terms. Compare the position,
+    // not the words: a reminder's text may contain it.
+    if !wantsInfoOnly && CommandLine.arguments.dropFirst().first != "request-access" {
+        Reminders.requireAccess()
     }
+    CLI.main()
 }

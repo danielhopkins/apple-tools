@@ -47,8 +47,12 @@ Keep it that way: new network use goes in its own target and is opt-in.
 Start every access failure with `apple status` (`--json` for detail). It never
 prompts. The user must approve grants in their own terminal; an agent cannot.
 
-- **reminders, calendar, contacts** disclaim: the grant belongs to the binary
-  and works from any terminal. Never suggest switching terminals for these.
+- **reminders, calendar, contacts** disclaim: the grant works from any terminal.
+  Never suggest switching terminals for these. With AppleTools.app installed,
+  `apple` runs the app's copies under the app's grant; `apple --which` shows it.
+- **Exit 77 from those three means no permission.** Do not retry. `<tool>
+  request-access` opens the window: run it only when the user asks. Set
+  `APPLE_TOOLS_NONINTERACTIVE=1` so nothing ever asks.
 - **mail, messages, phone, maps, notes** read stores under Full Disk Access of
   the *calling terminal*. Mail's compose and `move` also need Automation → Mail.
 - macOS prompts only from `notDetermined`. Calendar `writeOnly` looks granted

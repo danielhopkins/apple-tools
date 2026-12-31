@@ -10,7 +10,7 @@ let store = EKEventStore()
 
 // MARK: - Access
 
-private let settingsPath = "System Settings → Privacy & Security → Calendars"
+private let settingsPath = AccessPrompt.settings("Calendars")
 
 /// Takes ownership of this process's TCC identity, unless Calendar already
 /// works.
@@ -30,9 +30,10 @@ func claimOwnTCCIdentity() {
         unless: status == .fullAccess || status == .authorized)
 }
 
-/// Prompts for (or confirms) Calendar access. Called at the top of each command
-/// rather than at startup, so `--help` works without a TCC grant.
-func requireCalendarAccess() throws {
+/// Returns when Calendar can be read, and exits 77 when it cannot. Called at the
+/// top of each command rather than at startup, so `--help` works without a TCC
+/// grant. `explicit` is `request-access`; see `AccessPrompt`.
+func requireCalendarAccess(explicit: Bool = false) throws {
     claimOwnTCCIdentity()
 
     // macOS only shows a prompt when the status is notDetermined. Once it is
@@ -45,41 +46,29 @@ func requireCalendarAccess() throws {
     case .fullAccess, .authorized:
         return
     case .writeOnly:
-        throw ValidationError(
+        AccessPrompt.stop(
             """
             calendar access is set to "Add Only", which cannot read events.
-            macOS will not prompt to upgrade this, so change it by hand:
-            \(settingsPath) → set this terminal to "Full Access".
+            macOS will not prompt to upgrade this, so set it to "Full Access" in:
+            \(settingsPath)
             """)
     case .denied:
-        throw ValidationError(
+        AccessPrompt.stop(
             """
             calendar access was denied. macOS will not prompt again, so re-enable it in:
             \(settingsPath)
             """)
     case .restricted:
-        throw ValidationError(
+        AccessPrompt.stop(
             "calendar access is restricted by a device policy or parental controls.")
     case .notDetermined:
-        break  // fall through and prompt
+        break  // fall through and ask, if a person is there
     @unknown default:
         break
     }
 
-    let semaphore = DispatchSemaphore(value: 0)
-    var granted = false
-    var returnError: Error?
-    store.requestFullAccessToEvents { ok, error in
-        granted = ok
-        returnError = error
-        semaphore.signal()
-    }
-    semaphore.wait()
-
-    guard granted else {
-        let detail = returnError.map { ": \($0.localizedDescription)" } ?? ""
-        throw ValidationError(
-            "calendar access was not granted\(detail)\nGrant it in \(settingsPath).")
+    AccessPrompt.require("Calendars", explicit: explicit) {
+        store.requestFullAccessToEvents(completion: $0)
     }
 }
 
@@ -528,7 +517,7 @@ struct AppleCalendar: ParsableCommand {
                       Invitees.self, Invite.self, Delete.self,
                       SyncStatusCommand.self, SyncErrors.self, Unsynced.self,
                       Resync.self,
-                      Status.self],
+                      Status.self, RequestAccess.self],
         defaultSubcommand: Events.self
     )
 }
@@ -555,7 +544,7 @@ struct Status: ParsableCommand {
             case .denied:        return ("denied", false, "Re-enable in \(settingsPath).")
             case .restricted:    return ("restricted", false, "Blocked by device policy.")
             case .notDetermined: return ("notDetermined", false,
-                "Run any command to trigger the permission prompt.")
+                AccessPrompt.howToAsk)
             @unknown default:    return ("unknown", false, nil)
             }
         }()
@@ -571,6 +560,16 @@ struct Status: ParsableCommand {
             print("Calendar access: \(name)\(usable ? "" : "  (cannot read events)")")
             if let advice { print(advice) }
         }
+    }
+}
+
+struct RequestAccess: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Ask macOS for Calendar permission. Opens a window a person must answer")
+
+    func run() throws {
+        try requireCalendarAccess(explicit: true)
+        print("Calendar access: granted")
     }
 }
 

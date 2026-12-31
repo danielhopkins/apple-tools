@@ -112,7 +112,8 @@ binary_name() {
 
 # Find a tool, in order of preference:
 #   0. $APPLE_TOOLS_BIN       — an explicit override dir (`make dev` sets this)
-#   1. alongside this script  — an installed layout (Homebrew, `make install`)
+#   1. alongside this script  — an installed layout (Homebrew, `make install`),
+#                               or the app's copy of that tool; see app_copy
 #   2. the source checkout    — running straight out of the repo
 #   3. $PATH                  — installed some other way
 #
@@ -132,7 +133,7 @@ resolve() {
     fi
 
     if [ -x "$BIN_DIR/$name" ]; then
-        echo "$BIN_DIR/$name"
+        app_copy "$name" || echo "$BIN_DIR/$name"
         return 0
     fi
 
@@ -155,6 +156,32 @@ resolve() {
 
     echo "error: '$name' not found. Run 'make build' in $ROOT, or 'make install'." >&2
     return 1
+}
+
+# The copy of a tool inside AppleTools.app, when the app is installed.
+#
+# 🛑 ONLY THE THREE TOOLS THAT HOLD THEIR OWN GRANT. macOS keys that grant to the
+# full path of a bare binary, and Homebrew's path carries the version, so every
+# `brew upgrade` lost it: the same file copied elsewhere reads `notDetermined`.
+# A binary inside the app is keyed to the app's bundle id instead, which an
+# update does not change. The other tools use the terminal's grant, so their
+# path makes no difference.
+#
+# ⚠️ It only stands in for an INSTALLED copy. A source checkout keeps running
+# its own build, or a change to a tool would test the app's old one. An app
+# bundle runs its own copy for the same reason: a development build must not
+# reach into the installed app.
+#
+# APPLE_TOOLS_APP_HELPERS names another directory; empty turns this off.
+app_copy() {
+    local dir="${APPLE_TOOLS_APP_HELPERS-/Applications/AppleTools.app/Contents/Helpers}"
+    case "$1" in
+        reminders|apple-calendar|apple-contacts) ;;
+        *) return 1 ;;
+    esac
+    case "$BIN_DIR" in *.app/Contents/Helpers) return 1 ;; esac
+    [ -n "$dir" ] && [ -x "$dir/$1" ] || return 1
+    echo "$dir/$1"
 }
 
 # The plugin manager, a Python script that lives beside this one. It is not a
@@ -254,7 +281,7 @@ want_json = sys.argv[1] == "1"
 
 # Which System Settings pane, and whether the grant follows the tool or the
 # terminal that launched it. That distinction is the whole reason this report
-# is useful: three of these are per-tool, two are per-terminal.
+# is useful: three of these work from any terminal, the rest are per-terminal.
 META = {
     "notes":     ("Full Disk Access",    "terminal"),
     # Two grants, two halves: Full Disk Access reads the mail store, Automation

@@ -1,6 +1,10 @@
 import Darwin
 import Foundation
 
+/// The disclaimed child, for the signal handler below. A C handler can capture
+/// nothing, so this has to be a global.
+private var disclaimedChild: pid_t = 0
+
 /// Make a command-line tool responsible for its own TCC permissions.
 ///
 /// macOS attributes a privacy request not to the process that makes it but to
@@ -36,7 +40,9 @@ public enum TCCResponsibility {
     /// process launch. Otherwise this spawns a disclaimed copy of the current
     /// binary with the same arguments, wires it to the same stdio, waits for it,
     /// and exits with its status — so from the caller's point of view it simply
-    /// never returns.
+    /// never returns. A signal that would stop this process goes to the child
+    /// first, so stopping the command never leaves a child behind. SIGKILL cannot
+    /// be passed on; `AccessPrompt.timeout` limits what that leaves waiting.
     ///
     /// Falls through (rather than failing) on any error, leaving the caller to
     /// request access the ordinary way.
@@ -74,11 +80,36 @@ public enum TCCResponsibility {
             for pointer in envp where pointer != nil { free(pointer) }
         }
 
+        // 🛑 Hold the signals back until there is a child to pass them to. The
+        // child must start with the ORIGINAL mask: it would inherit this one,
+        // and then nothing short of SIGKILL could stop it.
+        let forwarded = [SIGTERM, SIGINT, SIGHUP, SIGQUIT]
+        var held = sigset_t(), original = sigset_t()
+        sigemptyset(&held)
+        for number in forwarded { sigaddset(&held, number) }
+        pthread_sigmask(SIG_BLOCK, &held, &original)
+        posix_spawnattr_setsigmask(&attributes, &original)
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGMASK))
+
         // No file actions: the child inherits stdin/stdout/stderr, so output and
         // exit codes pass through unchanged.
         var child: pid_t = 0
         guard posix_spawn(&child, executable, nil, &attributes, &argv, &envp) == 0
-        else { return }
+        else {
+            pthread_sigmask(SIG_SETMASK, &original, nil)
+            return
+        }
+
+        disclaimedChild = child
+        for number in forwarded {
+            // A signal the caller ignores (nohup) stays ignored, here and in the
+            // child, which inherited that.
+            let before = signal(number) { kill(disclaimedChild, $0) }
+            if unsafeBitCast(before, to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self) {
+                signal(number, SIG_IGN)
+            }
+        }
+        pthread_sigmask(SIG_SETMASK, &original, nil)
 
         var status: Int32 = 0
         while waitpid(child, &status, 0) < 0 && errno == EINTR {}
