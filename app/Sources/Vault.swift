@@ -318,8 +318,10 @@ final class Vault: ObservableObject {
                 try eraseFiles(patience: patience)
             }
         } catch where !entered {
-            throw Failure("the key is deleted, but the files of the index are still there: "
-                          + "\(error). Quit every copy of AppleTools, open it, and use "
+            // ⚠️ Not "the key is deleted": a copy that makes a vault adds a new one.
+            throw Failure("\(error). The old key is deleted, but the files of the index "
+                          + "are still there, and the other copy can have made a new key. "
+                          + "Quit every copy of AppleTools, open it, and use "
                           + "\u{201c}Delete the Index\u{2026}\u{201d} again.")
         }
     }

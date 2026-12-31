@@ -1165,6 +1165,8 @@ class Vault(unittest.TestCase):
             self.assertLess(time.time() - started, 20)
             self.assertIn("another copy of AppleTools", said)
             self.assertIn("files of the index are still there", said)
+            self.assertIn("can have made a new key", said)
+            self.assertNotIn("the key is deleted", said)
             # The key goes at once, whoever has the lock.
             self.assertEqual(self.do("key")["key"], "")
             self.assertTrue(os.path.isdir(self.image))
