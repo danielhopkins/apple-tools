@@ -219,6 +219,9 @@ final class AppModel: ObservableObject {
                     self.vaultProgress = nil
                     self.vaultFailure = outcome
                     self.vault.read()
+                    // Now, not at the next turn: the Storage pane still shows
+                    // the index that is gone.
+                    self.refreshStats()
                     self.reread()
                 }
             }

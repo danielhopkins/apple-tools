@@ -48,6 +48,10 @@ final class Vault: ObservableObject {
     nonisolated static var image: URL {
         Paths.supportDirectory.appendingPathComponent("index.sparsebundle")
     }
+    /// The image while it is made. See `create`.
+    nonisolated static var newImage: URL {
+        Paths.supportDirectory.appendingPathComponent("index.new.sparsebundle")
+    }
     /// Where the index lives once the vault holds it.
     nonisolated static var databaseInVault: URL {
         mountPoint.appendingPathComponent("lab-index.db")
@@ -189,7 +193,7 @@ final class Vault: ObservableObject {
             throw Failure("there is an encrypted image already; it was not replaced")
         }
         let key = try keyForNewImage()
-        let half = Paths.supportDirectory.appendingPathComponent("index.new.sparsebundle")
+        let half = newImage
         try? FileManager.default.removeItem(at: half)
         try hdiutil(["create",
                      "-size", "\(gigabytes)g",
@@ -289,7 +293,7 @@ final class Vault: ObservableObject {
             Thread.sleep(forTimeInterval: 0.5)
         }
         let plain = Paths.plainDatabase.path
-        for path in [image.path, unfinished.path, moving.path,
+        for path in [image.path, newImage.path, unfinished.path, moving.path,
                      plain, plain + "-wal", plain + "-shm", plain + "-journal"]
         where try !isAbsent(URL(fileURLWithPath: path)) {
             try FileManager.default.removeItem(atPath: path)

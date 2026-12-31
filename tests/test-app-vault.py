@@ -1035,9 +1035,11 @@ class Vault(unittest.TestCase):
         self.make_both()
         self.do("prepare")
         key = self.do("key")["key"]
+        half = self.at("support/index.new.sparsebundle")
+        os.makedirs(half + "/bands")
         self.assertEqual(self.do("erase"), {"failure": ""})
         self.assertEqual(self.do("key")["key"], "")
-        for path in (self.image, self.plain, self.inside):
+        for path in (self.image, half, self.plain, self.inside):
             self.assertFalse(os.path.lexists(path), path)
         self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
         self.assertNotIn(self.do("key")["key"], ("", key))
