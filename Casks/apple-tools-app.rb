@@ -26,7 +26,7 @@ cask "apple-tools-app" do
 
   # ⚠️ The app registers itself as a login item on first run, and disables the
   # `com.boulderhopkins.apple-index` launchd agent so the two never both bind
-  # the search socket. `zap` puts the agent back.
+  # the search socket.
   uninstall launchctl: "com.boulderhopkins.apple-index",
             quit:      "com.boulderhopkins.apple-tools"
 
@@ -90,9 +90,13 @@ cask "apple-tools-app" do
               "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/"
 
     The index holds the decoded plaintext of your mail. It lives in an AES-256
-    disk image that only this app mounts, and it is readable by anything running
-    as you WHILE THE APP IS OPEN. "Delete the Index" in the window removes it
-    and its key.
+    disk image that only this app mounts. Once the index is in the encrypted
+    vault, any program that runs as you can read it while the vault is open. The
+    vault is open while AppleTools runs, and a normal quit closes it. The vault
+    can stay open after a crash, a forced quit, or a quit that cannot close it,
+    for example while another program uses the index. The index then stays
+    readable until a later quit closes the vault, or until the Mac restarts.
+    "Delete the Index" in the window removes it and its key.
 
     `brew uninstall --zap` removes the index but keeps its key. After it, check
     that the index is not still mounted:

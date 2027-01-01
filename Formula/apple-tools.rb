@@ -84,7 +84,8 @@ class AppleTools < Formula
       The app also refreshes the index on its own, every five minutes. Without
       it, `apple-index refresh` is a job you run by hand.
       Detail: #{HOMEBREW_PREFIX}/opt/apple-tools/libexec/index/SECURITY.md
-      Remove the index at any time with: apple-index forget
+      apple-index forget removes the index. If you use the app, use Delete the
+      Index in its window instead.
 
       Claude skills are installed to:
         #{HOMEBREW_PREFIX}/share/apple-tools/skills
