@@ -660,8 +660,15 @@ release the app before the formula, or with it. An app from before exit 77 and
 `request-access` still waits without a limit, and its `apple-contacts` takes
 `request-access` for a search term.
 
-🛑 **`brew zap` deletes the index AND its Keychain key.** Leaving an encrypted
-image and a key behind after an uninstall is worse than deleting them.
+🛑 **`brew uninstall --zap` removes the index, NOT its Keychain key.** The key
+opens the image in the Trash, or any backup of it. After the uninstall, you can
+delete the key. Then nobody can open the encrypted image, unless a Keychain
+backup has the key. A plain `lab-index.db` in the Trash, or in a backup from
+before the move into the vault, stays readable:
+
+```
+security delete-generic-password -s com.boulderhopkins.apple-tools.index -a index-vault
+```
 
 ⚠️ **The notarytool credential is a keychain profile named `MiniMusic`**, after
 the first app it was stored for. Restore it with:

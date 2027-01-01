@@ -78,12 +78,14 @@ class AppleTools < Formula
         apple-index refresh
 
       🛑 That index is NOT encrypted unless you also install the app, which
-      moves it into an AES-256 disk image keyed to your Keychain:
+      moves it into an AES-256 disk image when you first open it. The key is in
+      your Keychain:
         brew install --cask danielhopkins/formulae/apple-tools-app
       The app also refreshes the index on its own, every five minutes. Without
       it, `apple-index refresh` is a job you run by hand.
       Detail: #{HOMEBREW_PREFIX}/opt/apple-tools/libexec/index/SECURITY.md
-      Remove the index at any time with: apple-index forget
+      apple-index forget removes the index. If you use the app, use Delete the
+      Index in its window instead.
 
       Claude skills are installed to:
         #{HOMEBREW_PREFIX}/share/apple-tools/skills
