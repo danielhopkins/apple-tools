@@ -542,8 +542,12 @@ temporary folder.
   record can be from a run that ended badly. `index.moving` says which file to
   use, and never which one to delete.
 - 🛑 **Every decision about the vault is made with the volume held open**
-  (`holdingVault`). A quit, also of another copy of the app, detaches it at any
-  other moment, and the vault then looks empty.
+  (`holdingVault`). Another program, or an older copy of the app that quits, can
+  detach it at any other moment, and the vault then looks empty.
+- 🛑 **A quit during the launch waits for `vault.lock`**, 10 seconds at most, and
+  no attach starts after it. A move stops at its next step (`stopIfQuitting`), and
+  the next launch continues. `hdiutil attach` outlives the app: without the wait
+  it mounted the vault with no app to close it.
 - 🛑 **A failure before step 6 leaves the plain index in use.** The window says
   why and that it is not encrypted, and the next launch tries again. While
   `index.moving` says `moving`, the plain file is used even when the image does

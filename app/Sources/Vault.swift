@@ -20,11 +20,14 @@
 //   🛑 WHILE MOUNTED, any process running as this user can still read it
 //
 // That last line is the same exposure the plaintext file always had, now
-// limited to the time the app is running rather than forever. It is an
+// limited to the time the volume is mounted: from the launch to the quit, and
+// longer after a crash, or when another program holds the index at the quit.
+// See `closeForQuit`. It is an
 // improvement and it is not a solution. Anything stronger needs the readers
 // themselves to hold a key, which is the SQLCipher work above.
 
 import Foundation
+import os
 import Security
 
 @MainActor
@@ -192,6 +195,7 @@ final class Vault: ObservableObject {
         guard try isAbsent(image) else {
             throw Failure("there is an encrypted image already; it was not replaced")
         }
+        try stopIfQuitting()
         let key = try keyForNewImage()
         let half = newImage
         try? FileManager.default.removeItem(at: half)
@@ -210,6 +214,7 @@ final class Vault: ObservableObject {
     }
 
     nonisolated static func mount() throws {
+        try stopIfQuitting()
         guard let key = try Paths.vaultKey.read() else {
             // 🛑 "Delete the Index" deletes the plain file too, so it is no
             // advice while that one is there.
@@ -243,11 +248,94 @@ final class Vault: ObservableObject {
                      timeout: .infinity)
     }
 
-    nonisolated static func unmount() {
+    /// Returns what `hdiutil` said when it failed.
+    @discardableResult
+    nonisolated static func unmount(timeout: TimeInterval = Paths.unmountTimeout) -> String? {
         // ⚠️ Best effort. A busy volume refuses, and forcing it while an ingest
         // is writing would corrupt the index.
-        try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil,
-                     timeout: Paths.unmountTimeout)
+        do {
+            try hdiutil(["detach", mountPoint.path], key: nil, timeout: timeout)
+            return nil
+        } catch { return "\(error)" }
+    }
+
+    /// Close the vault because the app quits. False when it is still open.
+    /// Stop the search endpoint before this.
+    ///
+    /// 🛑 THE CHILDREN FIRST. An ingest outlives the app, and with the index
+    /// open in it every detach fails. The volume then stayed mounted, and
+    /// readable, with no app to close it.
+    ///
+    /// ⚠️ A child needs a moment to end, up to five seconds if it ignores
+    /// SIGTERM, so one try is not enough. NEVER `-force`: see `unmount`.
+    ///
+    /// 🛑 UNDER `vault.lock`, because the launch can still be opening the vault.
+    /// `hdiutil attach` also outlives the app, and mounted the vault after a
+    /// quit that had found nothing to close.
+    ///
+    /// ⚠️ THE MAIN THREAD WAITS HERE, so nothing in it may need the main actor.
+    /// The wait for the lock is part of `quitPatience`. The last try starts
+    /// before that is over and ends at most `quitUnmountTimeout` and
+    /// `Child.run`'s ten seconds later.
+    @MainActor static func closeForQuit(_ indexer: Indexer) -> Bool {
+        indexer.halt {}
+        quitting.withLock { $0 = true }
+        let deadline = Date().addingTimeInterval(Paths.quitPatience)
+        var problem: String?
+        do {
+            try whileLocked(wait: Paths.quitPatience, log: { _ in }) { problem = closeVault(by: deadline) }
+        } catch is Busy {
+            problem = "the vault can be open at \(mountPoint.path), because AppleTools was "
+                + "still opening it or deleting it"
+        } catch {
+            // No lock to be had. The vault must close all the same.
+            problem = closeVault(by: deadline)
+        }
+        guard let problem else { return true }
+        writeLog("the app quit, and \(problem). Other programs of this user can read the "
+                 + "index until the vault closes. The next quit tries again.")
+        return false
+    }
+
+    /// Set once, by the quit. No `mount` starts after it.
+    nonisolated static let quitting = OSAllocatedUnfairLock(initialState: false)
+
+    /// Before each slow step of the launch, which has the lock that the quit
+    /// waits for. ⚠️ Only where a failure is safe already.
+    nonisolated static func stopIfQuitting() throws {
+        if quitting.withLock({ $0 }) { throw Failure("AppleTools is quitting") }
+    }
+
+    /// Returns why the vault is not closed.
+    nonisolated private static func closeVault(by deadline: Date) -> String? {
+        while mountedNow() {
+            let said = unmount(timeout: Paths.quitUnmountTimeout)
+            guard mountedNow() else {
+                // ⚠️ The volume can go and the image stay attached, unlocked.
+                return said.map {
+                    "the volume is closed, but the image can still be attached: \($0)"
+                }
+            }
+            guard Date().addingTimeInterval(0.5) < deadline else {
+                return "the vault is still open at \(mountPoint.path), because it did not "
+                    + "close: \(said ?? "no error")"
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        return nil
+    }
+
+    /// For what no window shows, or shows only until the next launch.
+    nonisolated static func writeLog(_ line: String) {
+        let note = "\(Date()): \(line)\n"
+        let path = Paths.logDirectory.appendingPathComponent("vault.log")
+        if let handle = try? FileHandle(forWritingTo: path) {
+            handle.seekToEndOfFile()
+            handle.write(note.data(using: .utf8)!)
+            try? handle.close()
+        } else {
+            try? note.write(to: path, atomically: true, encoding: .utf8)
+        }
     }
 
     /// Delete the index, the image and the key. Call it when no ingest runs.
@@ -268,13 +356,18 @@ final class Vault: ObservableObject {
         do {
             try whileLocked(wait: wait, log: log) {
                 entered = true
+                // The window still shows the wait.
+                log("deleting the index…")
                 // The copy that had the lock can have made a new key.
                 destroyKey()
                 try eraseFiles(patience: patience)
             }
         } catch where !entered {
-            throw Failure("the key is deleted, but the files of the index are still there: "
-                          + "\(error). Quit every copy of AppleTools, open it, and use "
+            // ⚠️ Not "the key is deleted": a copy that makes a vault adds a new one.
+            throw Failure("\(error). The old key is deleted, but the files of the index "
+                          + "are still there"
+                          + (error is Busy ? ", and the other copy can have made a new key. " : ". ")
+                          + "Quit every copy of AppleTools, open it, and use "
                           + "\u{201c}Delete the Index\u{2026}\u{201d} again.")
         }
     }
@@ -283,18 +376,20 @@ final class Vault: ObservableObject {
         // ⚠️ The search endpoint was only just told to stop.
         let deadline = Date().addingTimeInterval(patience)
         while mountedNow() {
-            unmount()
+            let said = unmount()
             guard mountedNow() else { break }
             guard Date() < deadline else {
-                throw Failure("the key is deleted, but another process still uses the "
-                              + "index, so its files are still there. Quit AppleTools, open "
+                throw Failure("the key is deleted, but the vault did not close, so its files "
+                              + "are still there: \(said ?? "no error"). Quit AppleTools, open "
                               + "it, and use \u{201c}Delete the Index\u{2026}\u{201d} again.")
             }
             Thread.sleep(forTimeInterval: 0.5)
         }
         let plain = Paths.plainDatabase.path
-        for path in [image.path, newImage.path, unfinished.path, moving.path,
-                     plain, plain + "-wal", plain + "-shm", plain + "-journal"]
+        // 🛑 THE PLAIN FILES FIRST. A file that cannot be deleted ends this, and
+        // the images are inert without the key.
+        for path in [plain, plain + "-wal", plain + "-shm", plain + "-journal",
+                     image.path, newImage.path, unfinished.path, moving.path]
         where try !isAbsent(URL(fileURLWithPath: path)) {
             try FileManager.default.removeItem(atPath: path)
         }
@@ -369,6 +464,11 @@ extension Vault {
                 + " Nothing is lost. The next launch tries again.")
     }
 
+    /// Somebody else had `vault.lock` for the whole wait.
+    private struct Busy: Error, CustomStringConvertible {
+        let description = "another copy of AppleTools is still opening the index"
+    }
+
     /// 🛑 ONE COPY OF THE APP AT A TIME. Two copies at once both found no index
     /// and both made one. Everything `prepare` looks at, it looks at after it
     /// has this lock.
@@ -389,7 +489,7 @@ extension Vault {
                 throw Failure("cannot lock \(path): " + String(cString: strerror(errno)))
             }
             guard Date() < deadline else {
-                throw Failure("another copy of AppleTools is still opening the index")
+                throw Busy()
             }
             if !told { log("waiting for another copy of AppleTools…"); told = true }
             Thread.sleep(forTimeInterval: 0.2)

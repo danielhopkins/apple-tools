@@ -223,9 +223,10 @@ extension Vault {
 
     /// Do something with the volume held open.
     ///
-    /// 🛑 EVERY DECISION ABOUT WHAT IS IN THE VAULT IS MADE IN HERE. A quit, also
-    /// of another copy of the app, detaches the image, and the same paths then
-    /// name an ordinary, empty folder. A volume with an open folder stays.
+    /// 🛑 EVERY DECISION ABOUT WHAT IS IN THE VAULT IS MADE IN HERE. Another
+    /// program, or an older copy of the app that quits, can detach the image, and
+    /// the same paths then name an ordinary, empty folder. A volume with an open
+    /// folder stays.
     nonisolated private static func holdingVault<T>(_ body: (Int32) throws -> T) throws -> T {
         let volume = open(mountPoint.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard volume >= 0 else { throw Failure("the encrypted image is not mounted") }
@@ -330,7 +331,7 @@ extension Vault {
             let tried = Result { try mount() }
             // ⚠️ Ask the filesystem also after a success.
             if mountedNow() { break }
-            guard Date() < deadline else {
+            guard Date() < deadline, !quitting.withLock({ $0 }) else {
                 try tried.get()
                 throw Failure("hdiutil attached the image, but the volume is not there")
             }
@@ -343,6 +344,7 @@ extension Vault {
     /// (measured on macOS 27.3), so "busy" means that the key is right. Any other
     /// answer stops the move.
     nonisolated private static func checkKey() throws {
+        try stopIfQuitting()
         guard let key = try Paths.vaultKey.read() else {
             throw Failure("the vault key is gone from the Keychain")
         }
@@ -439,6 +441,7 @@ extension Vault {
         }
         var at: off_t = 0
         while true {
+            try stopIfQuitting()
             let count = try fill(one, a, at)
             guard try fill(two, b, at) == count, memcmp(a, b, count) == 0 else { return false }
             if count < size { return true }

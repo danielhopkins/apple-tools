@@ -40,6 +40,8 @@ enum Paths {
     static let hdiutil = URL(fileURLWithPath: env["TEST_HDIUTIL"] ?? "/usr/bin/hdiutil")
     static let hdiutilTimeout = TimeInterval(env["TEST_HDIUTIL_TIMEOUT"] ?? "60")!
     static let unmountTimeout = TimeInterval(env["TEST_UNMOUNT_TIMEOUT"] ?? "20")!
+    static let quitUnmountTimeout = TimeInterval(env["TEST_UNMOUNT_TIMEOUT"] ?? "10")!
+    static let quitPatience = TimeInterval(env["TEST_QUIT_PATIENCE"] ?? "10")!
     static let indexScript: URL? = URL(fileURLWithPath: env["TEST_SCRIPT"]!)
     static let python = URL(fileURLWithPath: "/usr/bin/python3")
     static let initTimeout = TimeInterval(env["TEST_INIT_TIMEOUT"] ?? "60")!
@@ -75,7 +77,7 @@ import Foundation
 @main enum Main {
     /// Let the main actor work until `done`, as the app's run loop does.
     @MainActor static func spin(_ done: () -> Bool) {
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(60)
         while !done(), Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
@@ -118,8 +120,12 @@ import Foundation
             Vault.destroyKey()
         case "erase":
             let wait = TimeInterval(Paths.env["TEST_WAIT"] ?? "60")!
-            do { try Vault.erase(wait: wait, patience: 2); answer = ["failure": ""] }
+            var said: [String] = []
+            do { try Vault.erase(wait: wait, patience: 2) { said.append($0) }; answer = ["failure": ""] }
             catch { answer = ["failure": "\(error)"] }
+            if let path = Paths.env["TEST_SAID"] {
+                try said.joined(separator: "\\n").write(toFile: path, atomically: true, encoding: .utf8)
+            }
         case "indexer":
             // Every way into the indexer, first before the launch is over.
             let indexer = Indexer()
@@ -137,6 +143,33 @@ import Foundation
             spin { over }
             indexer.refresh()
             answer["halted"] = over && !indexer.isRunning
+        case "quit":
+            // As `AppModel.willQuit`, with a search endpoint that `TEST_SEARCH` is.
+            let search = Process()
+            search.executableURL = Paths.python
+            search.arguments = ["-c", Paths.env["TEST_SEARCH"] ?? "", Vault.databaseInVault.path]
+            try search.run()
+            let indexer = Indexer()
+            indexer.blocked = false
+            if Paths.env["TEST_SCRIPT"]!.hasPrefix(Paths.supportDirectory.path) { indexer.refresh() }
+            for name in (Paths.env["TEST_UP"] ?? "").split(separator: " ") {
+                let up = Paths.supportDirectory.appendingPathComponent(String(name)).path
+                spin { FileManager.default.fileExists(atPath: up) }
+            }
+            let started = Date()
+            Child.end(search)
+            let closed = Vault.closeForQuit(indexer)
+            answer = ["closed": closed, "seconds": Date().timeIntervalSince(started)]
+        case "quit-launch":
+            // The user quits while the launch attaches the image.
+            DispatchQueue.global().async { _ = Vault.prepare { _ in } }
+            let up = Paths.supportDirectory.appendingPathComponent("up").path
+            spin { FileManager.default.fileExists(atPath: up) }
+            let started = Date()
+            answer = ["closed": Vault.closeForQuit(Indexer()),
+                      "seconds": Date().timeIntervalSince(started)]
+            // A launch that gets the lock only now.
+            if Paths.env["TEST_LATE"] != nil { answer["late"] = Vault.prepare { _ in }.failure ?? "" }
         case "stop-nothing":
             Child.stop(Process(), SIGTERM)
             answer = ["alive": true]
@@ -1037,6 +1070,148 @@ class Vault(unittest.TestCase):
         self.assertLess(time.time() - started, 20)
         self.assertTrue(os.path.ismount(self.mount))
 
+    # The quit.
+
+    HOLDS = ("import os, signal, sqlite3, sys, time\n"
+             "%s\n"
+             "db = sqlite3.connect(sys.argv[%d])\n"
+             "db.execute('SELECT COUNT(*) FROM record').fetchone()\n"
+             "open(%r, 'w').write(str(os.getpid()))\n"
+             "os.rename(%r, %r)\n"
+             "time.sleep(300)\n")
+    DEAF = "signal.signal(signal.SIGTERM, signal.SIG_IGN)"
+
+    def holds(self, name, argument, before=""):
+        """A program that has the index open and says so in support/`name`."""
+        half = self.at(name)
+        return self.HOLDS % (before, argument, half, half, self.at("support/" + name))
+
+    def writer(self, before=""):
+        # In the support folder: that tells "quit" to start a cycle.
+        path = self.at("support/index.py")
+        with open(path, "w") as f:
+            f.write("import sys\nif 'ingest' not in sys.argv: sys.exit(1)\n"
+                    + self.holds("up", 2, before))
+        return path
+
+    def assert_closed_at_quit(self, **env):
+        answer = self.do("quit", **env)
+        self.assertTrue(answer["closed"])
+        self.assertFalse(os.path.ismount(self.mount))
+        self.assertFalse(os.path.exists(self.at("support/vault.log")))
+        return answer["seconds"]
+
+    def test_a_quit_during_an_ingest_closes_the_vault(self):
+        for before in ("", self.DEAF):
+            with self.subTest(before):
+                self.do("prepare")
+                self.assert_closed_at_quit(TEST_SCRIPT=self.writer(before), TEST_UP="up")
+                self.assert_gone(self.at("support/up"))
+                os.remove(self.at("support/up"))
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.records(self.inside), 0)
+
+    def test_a_quit_ends_a_search_endpoint_that_does_not_listen(self):
+        self.do("prepare")
+        self.assert_closed_at_quit(TEST_SEARCH=self.holds("search", 1, self.DEAF),
+                                   TEST_UP="search")
+        self.assert_gone(self.at("support/search"))
+
+    def test_a_quit_waits_for_a_reader_that_ends_by_itself(self):
+        self.do("prepare")
+        with open(self.inside) as f:
+            reader = subprocess.Popen(["/bin/sleep", "3"], stdin=f)
+        self.addCleanup(reader.wait)
+        self.assert_closed_at_quit()
+
+    def test_a_quit_ends_and_says_that_the_vault_is_still_open(self):
+        self.do("prepare")
+        with open(self.inside, "rb"):
+            answer = self.do("quit", TEST_QUIT_PATIENCE="2")
+        self.assertFalse(answer["closed"])
+        self.assertLess(answer["seconds"], 15)
+        self.assertTrue(os.path.ismount(self.mount))
+        with open(self.at("support/vault.log")) as f:
+            said = f.read()
+        self.assertIn("still open", said)
+        self.assertIn("Resource busy", said)
+
+    def test_a_quit_ends_when_hdiutil_does_not(self):
+        self.do("prepare")
+        answer = self.do("quit", TEST_UNMOUNT_TIMEOUT="1", TEST_QUIT_PATIENCE="1",
+                         **self.hdiutil("trap '' TERM; while :; do sleep 1; done"))
+        self.assertFalse(answer["closed"])
+        # One try: 1 second, 5 for SIGTERM, and SIGKILL.
+        self.assertLess(answer["seconds"], 15)
+
+    def test_a_quit_says_that_the_image_can_still_be_attached(self):
+        self.do("prepare")
+        answer = self.do("quit", **self.hdiutil(
+            "/usr/bin/hdiutil \"$@\"; echo 'invented reason' >&2; exit 1"))
+        self.assertFalse(os.path.ismount(self.mount))
+        self.assertFalse(answer["closed"])
+        with open(self.at("support/vault.log")) as f:
+            self.assertIn("can still be attached: invented reason", f.read())
+
+    def quit_at_attach(self, number, **env):
+        """Quit while the attach with this number runs. It takes two seconds more."""
+        fake = self.hdiutil(
+            "[ $1 = attach ] || exec /usr/bin/hdiutil \"$@\"\n"
+            "echo >> '%(n)s'\n"
+            "[ $(wc -l < '%(n)s') -eq %(number)d ] || exec /usr/bin/hdiutil \"$@\"\n"
+            "touch '%(up)s'; sleep 2\n"
+            "/usr/bin/hdiutil \"$@\"; touch '%(over)s'"
+            % {"n": self.at("attached"), "number": number, "up": self.at("support/up"),
+               "over": self.at("over")})
+        # More time than the app gives: `hdiutil` is slow on a busy Mac, and
+        # other tests look at the limits.
+        answer = self.do("quit-launch", **dict(
+            fake, TEST_HDIUTIL_TIMEOUT="60", TEST_QUIT_PATIENCE="50", TEST_UNMOUNT_TIMEOUT="50", **env))
+        # Without the wait, it goes on after the app.
+        deadline = time.time() + 20
+        while not os.path.exists(self.at("over")) and time.time() < deadline:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        self.assertFalse(os.path.ismount(self.mount), "mounted without the app")
+        self.assertTrue(answer["closed"])
+        return answer
+
+    def test_a_quit_while_the_first_launch_mounts_the_vault(self):
+        self.assertIn("quitting", self.quit_at_attach(1, TEST_LATE="1")["late"])
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.records(self.inside), 0)
+
+    def test_a_quit_while_a_move_mounts_the_vault(self):
+        for number in (1, 2):
+            with self.subTest(number):
+                self.make_plain(3)
+                self.quit_at_attach(number)
+                # It stopped, and did not do the rest of the move first.
+                self.assertTrue(os.path.exists(self.plain))
+                self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+                self.assertEqual(self.records(self.inside), 3)
+                self.assertFalse(os.path.lexists(self.plain))
+                self.do("erase")
+                for name in ("attached", "over", "support/up"):
+                    os.remove(self.at(name))
+
+    def test_a_quit_does_not_wait_for_the_lock_for_ever(self):
+        self.do("prepare")
+        with open(self.at("support/vault.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            answer = self.do("quit", TEST_QUIT_PATIENCE="1")
+        self.assertFalse(answer["closed"])
+        self.assertLess(answer["seconds"], 5)
+        with open(self.at("support/vault.log")) as f:
+            self.assertIn("still opening it", f.read())
+
+    def test_a_vault_that_a_crash_left_open_is_used_and_closed(self):
+        self.do("prepare")
+        # `do` ends without a quit, as a crash does.
+        self.assertTrue(os.path.ismount(self.mount))
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assert_closed_at_quit()
+
     def test_a_lot_of_output_does_not_hang(self):
         loud = self.hdiutil("exec 0<&-; head -c 300000 /dev/zero | tr '\\0' x >&2; exit 1")
         self.assert_nothing_made(self.do("prepare", **dict(loud, TEST_HDIUTIL_TIMEOUT="30")),
@@ -1067,21 +1242,55 @@ class Vault(unittest.TestCase):
             self.assertLess(time.time() - started, 20)
             self.assertIn("another copy of AppleTools", said)
             self.assertIn("files of the index are still there", said)
+            self.assertIn("can have made a new key", said)
+            self.assertNotIn("the key is deleted", said)
             # The key goes at once, whoever has the lock.
             self.assertEqual(self.do("key")["key"], "")
             self.assertTrue(os.path.isdir(self.image))
             # The other copy makes a key while this one waits.
-            waiting = self.start("erase")
+            waiting = self.start("erase", TEST_SAID=self.at("said"))
             time.sleep(1)
             self.do("add", "a key of the other copy")
         self.assertEqual(self.finish(waiting), {"failure": ""})
+        with open(self.at("said")) as f:
+            self.assertEqual(f.read().split("\n"),
+                             ["waiting for another copy of AppleTools…", "deleting the index…"])
         self.assertEqual(self.do("key")["key"], "")
         self.assertFalse(os.path.lexists(self.image))
+
+    def test_erase_without_a_lock_file_does_not_blame_another_copy(self):
+        self.do("prepare")
+        self.quit()
+        os.remove(self.at("support/vault.lock"))
+        os.mkdir(self.at("support/vault.lock"))
+        said = self.do("erase")["failure"]
+        self.assertIn("Is a directory", said)
+        self.assertIn("files of the index are still there", said)
+        self.assertNotIn("copy can", said)
+        self.assertTrue(os.path.isdir(self.image))
+
+    def test_erase_with_a_detach_that_hangs_does_not_blame_another_process(self):
+        self.do("prepare")
+        said = self.do("erase", TEST_UNMOUNT_TIMEOUT="3", **self.hdiutil("sleep 300"))["failure"]
+        self.assertIn("detach did not finish in 3 seconds", said)
+        self.assertNotIn("process", said)
+        self.assertTrue(os.path.isdir(self.image))
+
+    def test_erase_deletes_the_plain_index_before_an_image_that_it_cannot_delete(self):
+        self.make_plain(3)
+        for half in (self.image, self.at("support/index.new.sparsebundle")):
+            os.mkdir(half)
+            stuck = half + "/token"
+            open(stuck, "w").close()
+            os.chflags(stuck, stat.UF_IMMUTABLE)
+            self.addCleanup(lambda p=stuck: os.path.exists(p) and os.chflags(p, 0))
+        self.assertNotEqual(self.do("erase")["failure"], "")
+        self.assertFalse(os.path.lexists(self.plain))
 
     def test_erase_keeps_an_image_that_is_in_use(self):
         self.do("prepare")
         with open(self.inside, "rb"):
-            self.assertIn("still uses", self.do("erase")["failure"])
+            self.assertIn("Resource busy", self.do("erase")["failure"])
             self.assertTrue(os.path.isdir(self.image))
             self.assertEqual(self.do("key")["key"], "")
         self.quit()

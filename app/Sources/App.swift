@@ -111,15 +111,7 @@ final class AppModel: ObservableObject {
             if let failure = launch.failure ?? launch.notice {
                 // 🛑 Write it down as well. This runs before any window exists,
                 // and the window forgets it at the next launch.
-                let note = "\(Date()): \(failure)\n"
-                let path = Paths.logDirectory.appendingPathComponent("vault.log")
-                if let handle = try? FileHandle(forWritingTo: path) {
-                    handle.seekToEndOfFile()
-                    handle.write(note.data(using: .utf8)!)
-                    try? handle.close()
-                } else {
-                    try? note.write(to: path, atomically: true, encoding: .utf8)
-                }
+                Vault.writeLog(failure)
             }
             Task { @MainActor in
                 self.vaultFailure = launch.failure.map { "Nothing is indexed: \($0)" }
@@ -276,18 +268,31 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The Quit button. ⚠️ Only this one compacts: a logout can stop a
+    /// compaction half way.
     func quit() {
-        indexer.saveState()
-        search.stop()
-        // ⚠️ Unmount AFTER the daemon is down. Detaching a volume a process
-        // still holds a file on fails, and the index would stay readable by
-        // anything on the machine until the next reboot.
-        toolProxy.stop()
-        Vault.unmount()
-        // ⚠️ Compaction needs the image detached, so it belongs here and
-        // nowhere else. It is best effort: a slow one must not hold a quit.
-        DispatchQueue.global(qos: .utility).async { Vault.compact() }
+        compactAfterQuit = true
         NSApp.terminate(nil)
+    }
+    private var compactAfterQuit = false
+
+    /// 🛑 EVERY QUIT COMES HERE, ONCE: the button, ⌘Q, a logout, an Apple event.
+    func willQuit() {
+        indexer.saveState()
+        // ⚠️ Unmount AFTER the daemon is down. Detaching a volume a process
+        // still holds a file on fails.
+        search.stop()
+        toolProxy.stop()
+        guard Vault.closeForQuit(indexer), compactAfterQuit else { return }
+        // ⚠️ Compaction needs the image detached, so it belongs here and
+        // nowhere else. It goes on without the app: a slow one must not hold
+        // a quit. The wait is for it to start and to read the key.
+        let compacted = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            Vault.compact()
+            compacted.signal()
+        }
+        _ = compacted.wait(timeout: .now() + 1)
     }
 
     /// A one line answer for the menu bar.
@@ -373,12 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         // Take the search endpoint down with the app. Leaving it bound to the
         // socket after a quit is how two daemons end up racing it.
-        MainActor.assumeIsolated {
-            AppModel.shared.indexer.saveState()
-            AppModel.shared.search.stop()
-            AppModel.shared.toolProxy.stop()
-            Vault.unmount()
-        }
+        MainActor.assumeIsolated { AppModel.shared.willQuit() }
     }
 }
 

@@ -132,7 +132,9 @@ final class SearchService: ObservableObject {
 
     func stop() {
         stopping = true
-        task?.terminate()
+        // ⚠️ It opens the index to load it, and for a moment every 60 seconds.
+        // The vault cannot close while it does.
+        if let task { Child.end(task) }
         task = nil
         state = .stopped
     }
