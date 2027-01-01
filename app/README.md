@@ -658,7 +658,9 @@ release the app before the formula, or with it. An app from before exit 77 and
 
 🛑 **`brew uninstall --zap` removes the index, NOT its Keychain key.** The key
 opens the image in the Trash, or any backup of it. After the uninstall, you can
-delete the key. Without it, nobody can open the index again:
+delete the key. Then nobody can open the encrypted image, unless a Keychain
+backup has the key. A plain `lab-index.db` in the Trash, or in a backup from
+before the move into the vault, stays readable:
 
 ```
 security delete-generic-password -s com.boulderhopkins.apple-tools.index -a index-vault

@@ -35,8 +35,9 @@ cask "apple-tools-app" do
   # the image in the Trash, or any backup of it. An old plain lab-index.db stays
   # readable in the Trash until you empty it.
   #
-  # After the uninstall, you can delete the key. Without it, nobody can open the
-  # index again, also not from the Trash or from a backup:
+  # After the uninstall, you can delete the key. Then nobody can open the
+  # encrypted image, unless a Keychain backup has the key. A plain lab-index.db
+  # in the Trash or in a backup stays readable:
   #
   #   security delete-generic-password -s com.boulderhopkins.apple-tools.index -a index-vault
   #
@@ -44,6 +45,10 @@ cask "apple-tools-app" do
   # health and shopping. They hold settings and data of the user, and the
   # apple-tools formula uses them too, also without the app. model.json also
   # stays. It is the model that the user chose.
+  #
+  # The `mnt/` files are for a plain index that an older version wrote into the
+  # bare mount folder. While the vault is mounted, these paths are in the vault,
+  # and the Trash for them is also inside the encrypted image.
   zap delete: [
         "~/Library/Application Support/apple-tools/index.sock",
         "~/Library/Application Support/apple-tools/lab-index.db.lock",
@@ -66,6 +71,11 @@ cask "apple-tools-app" do
         "~/Library/Application Support/apple-tools/lab-index.db-shm",
         "~/Library/Application Support/apple-tools/lab-index.db-wal",
         "~/Library/Application Support/apple-tools/logs",
+        "~/Library/Application Support/apple-tools/mnt/daemon.log",
+        "~/Library/Application Support/apple-tools/mnt/lab-index.db",
+        "~/Library/Application Support/apple-tools/mnt/lab-index.db-journal",
+        "~/Library/Application Support/apple-tools/mnt/lab-index.db-shm",
+        "~/Library/Application Support/apple-tools/mnt/lab-index.db-wal",
       ]
 
   caveats <<~EOS
@@ -107,8 +117,14 @@ cask "apple-tools-app" do
 
       hdiutil detach "$HOME/Library/Application Support/apple-tools/mnt"
 
-    Only after the uninstall, you can also delete the key. Without it, nobody can
-    open the index again, also not from the Trash or from a backup:
+    The detach fails while AppleTools or an index run uses the vault, and a quit
+    can take about 30 seconds. If it fails, wait, make sure that AppleTools is
+    closed, and try again.
+
+    Only after the uninstall, you can also delete the key. Then nobody can open
+    the encrypted image, in the Trash or in a backup, unless a backup of your
+    Keychain has the key. A plain lab-index.db can still be read: one in the
+    Trash, or one in a backup from before the move into the vault.
 
       security delete-generic-password -s com.boulderhopkins.apple-tools.index -a index-vault
   EOS
