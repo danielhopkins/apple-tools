@@ -285,6 +285,23 @@ Mail's bundle metadata is unchanged too — still **23 actions**, with
 entries are `MailMessageEntity` and `MailFocusConfigurationAction` (7), which
 carry no body.
 
+### Result: macOS 27.3 (26C5047e), 2026-11-26 — flags unchanged, signing is not
+
+`check-mail-intents` exits 1: the flags match the 27.0 table, and Mail's
+`Metadata.appintents` still declares 23 actions, now with assistant schemas for
+`mail.createDraft`, `updateDraft`, `saveDraft`, `sendDraft`, `replyMail` and
+`forwardMail`.
+
+🛑 **But `shortcuts sign --mode anyone` now signs a one-action shortcut for
+`com.apple.mail.ComposeMessageIntent`, `SaveDraftIntent` and
+`UpdateDraftIntent`** (exit 0), and unpacking the archive
+([below](#reading-a-signed-shortcut-without-installing-it)) shows the action
+still inside. That contradicts "`shortcuts sign` refuses any shortcut containing
+one" above. The 27.0 test plist was not kept, so whether 27.3 changed or the
+serialization differed is unknown. Either way the bit-4 rule no longer predicts
+signing. Import and run were **not** tried: a run can create a real draft, and
+the next step is a by-hand import of a shortcut with no recipient.
+
 ⚠️ **Unexplored: `is.workflow.actions.sendemail` is signable (`visibilityFlags=15`).**
 That is the *legacy* Shortcuts "Send Email" action, not an App Intent, and it is
 not covered by the dead-ends list above. Whether its body survives review
