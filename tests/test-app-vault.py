@@ -39,6 +39,7 @@ enum Paths {
     static let indexSources = ["notes", "mail"]
     static let hdiutil = URL(fileURLWithPath: env["TEST_HDIUTIL"] ?? "/usr/bin/hdiutil")
     static let hdiutilTimeout = TimeInterval(env["TEST_HDIUTIL_TIMEOUT"] ?? "60")!
+    static let unmountTimeout = TimeInterval(env["TEST_UNMOUNT_TIMEOUT"] ?? "20")!
     static let indexScript: URL? = URL(fileURLWithPath: env["TEST_SCRIPT"]!)
     static let python = URL(fileURLWithPath: "/usr/bin/python3")
     static let initTimeout = TimeInterval(env["TEST_INIT_TIMEOUT"] ?? "60")!
@@ -116,7 +117,8 @@ import Foundation
         case "forget-key":
             Vault.destroyKey()
         case "erase":
-            do { try Vault.erase(patience: 2); answer = ["failure": ""] }
+            let wait = TimeInterval(Paths.env["TEST_WAIT"] ?? "60")!
+            do { try Vault.erase(wait: wait, patience: 2); answer = ["failure": ""] }
             catch { answer = ["failure": "\(error)"] }
         case "indexer":
             // Every way into the indexer, first before the launch is over.
@@ -135,6 +137,9 @@ import Foundation
             spin { over }
             indexer.refresh()
             answer["halted"] = over && !indexer.isRunning
+        case "stop-nothing":
+            Child.stop(Process(), SIGTERM)
+            answer = ["alive": true]
         case "create":
             do { try Vault.create(); answer = ["failure": ""] }
             catch { answer = ["failure": "\\(error)"] }
@@ -370,6 +375,32 @@ class Vault(unittest.TestCase):
         with open(self.at("calls")) as f:
             self.assertEqual(sum("ingest" in line for line in f), 1)
         self.assert_gone(self.at("support/up"))
+
+    def test_a_halt_kills_a_writer_that_does_not_listen_and_the_index_is_whole(self):
+        self.make_plain(3)
+        # A committed row, then a big transaction that is never committed.
+        script = self.script(
+            "import signal, sqlite3\n"
+            "if 'ingest' not in sys.argv: sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "db = sqlite3.connect(%r)\n"
+            "db.execute('PRAGMA cache_size = 10')\n"
+            "db.execute('CREATE TABLE extra (b)')\n"
+            "db.execute('INSERT INTO extra VALUES (1)')\n"
+            "db.commit()\n"
+            "for _ in range(2000): db.execute('INSERT INTO extra VALUES (randomblob(4000))')\n"
+            "db.execute('DELETE FROM record')\n"
+            "open(%r, 'w').write(str(os.getpid()))\n"
+            "os.rename(%r, %r)\n"
+            "time.sleep(300)\n" % (self.plain, self.at("pid"), self.at("pid"),
+                                    self.at("support/up")))
+        self.assertEqual(self.do("indexer", TEST_SCRIPT=script)["halted"], True)
+        self.assert_gone(self.at("support/up"))
+        with sqlite3.connect(self.plain) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM extra").fetchone(), (1,))
+        db.close()
+        self.assertEqual(self.records(self.plain), 3)
 
     # 2. A creation that fails.
 
@@ -663,15 +694,15 @@ class Vault(unittest.TestCase):
         self.assertTrue(os.path.ismount(self.mount))
         self.assert_moved(3)
 
-    def closed_for_good(self, times):
-        """After a detach, `attach` fails this many times."""
+    def closed_for_good(self, times, status=1):
+        """After a detach, `attach` fails this many times, or says it did not."""
         return dict(self.hdiutil(
             'left="%s"\n'
             'if [ "$1" = attach ] && [ -s "$left" ]; then\n'
-            '  sed -i "" 1d "$left"; echo "attach failed - Resource busy" >&2; exit 1\n'
+            '  sed -i "" 1d "$left"; echo "attach failed - Resource busy" >&2; exit %d\n'
             'fi\n'
             '[ "$1" = detach ] && yes | head -%d > "$left"\n'
-            'exec /usr/bin/hdiutil "$@"' % (self.at("left"), times)), TEST_HDIUTIL_TIMEOUT="60")
+            'exec /usr/bin/hdiutil "$@"' % (self.at("left"), status, times)), TEST_HDIUTIL_TIMEOUT="60")
 
     def assert_closed_and_nothing_lost(self, plain):
         answer = self.do("prepare", **self.closed_for_good(1000))
@@ -694,6 +725,19 @@ class Vault(unittest.TestCase):
         self.assert_closed_and_nothing_lost(plain=3)
         self.assert_moved(3)
         self.assertEqual(self.indexes(), [3])
+
+    def test_an_attach_that_only_says_it_worked_is_not_tried_for_ever(self):
+        self.make_two()
+        process = self.start("prepare", **self.closed_for_good(1000, status=0))
+        try:
+            out, _ = process.communicate(timeout=40)
+        finally:
+            process.kill()
+        self.assertIn("the volume is not there", json.loads(out)["failure"])
+        with open(self.at("left")) as f:
+            self.assertGreater(len(f.readlines()), 980)
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.indexes(), [7, 8])
 
     def test_a_vault_that_opens_at_the_second_try(self):
         self.make_plain(3)
@@ -984,6 +1028,15 @@ class Vault(unittest.TestCase):
         self.assertTrue(self.do("prepare")["usable"])
         self.assertEqual(self.records(self.inside), 3)
 
+    def test_a_detach_that_hangs_does_not_hold_the_quit(self):
+        self.do("prepare")
+        hangs = dict(self.hdiutil("sleep 300"), TEST_HDIUTIL_TIMEOUT="60",
+                     TEST_UNMOUNT_TIMEOUT="1")
+        started = time.time()
+        self.do("unmount", **hangs)
+        self.assertLess(time.time() - started, 20)
+        self.assertTrue(os.path.ismount(self.mount))
+
     def test_a_lot_of_output_does_not_hang(self):
         loud = self.hdiutil("exec 0<&-; head -c 300000 /dev/zero | tr '\\0' x >&2; exit 1")
         self.assert_nothing_made(self.do("prepare", **dict(loud, TEST_HDIUTIL_TIMEOUT="30")),
@@ -995,12 +1048,35 @@ class Vault(unittest.TestCase):
         self.make_both()
         self.do("prepare")
         key = self.do("key")["key"]
+        half = self.at("support/index.new.sparsebundle")
+        os.makedirs(half + "/bands")
         self.assertEqual(self.do("erase"), {"failure": ""})
         self.assertEqual(self.do("key")["key"], "")
-        for path in (self.image, self.plain, self.inside):
+        for path in (self.image, half, self.plain, self.inside):
             self.assertFalse(os.path.lexists(path), path)
         self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
         self.assertNotIn(self.do("key")["key"], ("", key))
+
+    def test_erase_waits_for_another_copy_but_not_for_ever(self):
+        self.do("prepare")
+        self.quit()
+        with open(self.at("support/vault.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            started = time.time()
+            said = self.do("erase", TEST_WAIT="1")["failure"]
+            self.assertLess(time.time() - started, 20)
+            self.assertIn("another copy of AppleTools", said)
+            self.assertIn("files of the index are still there", said)
+            # The key goes at once, whoever has the lock.
+            self.assertEqual(self.do("key")["key"], "")
+            self.assertTrue(os.path.isdir(self.image))
+            # The other copy makes a key while this one waits.
+            waiting = self.start("erase")
+            time.sleep(1)
+            self.do("add", "a key of the other copy")
+        self.assertEqual(self.finish(waiting), {"failure": ""})
+        self.assertEqual(self.do("key")["key"], "")
+        self.assertFalse(os.path.lexists(self.image))
 
     def test_erase_keeps_an_image_that_is_in_use(self):
         self.do("prepare")
@@ -1022,6 +1098,12 @@ class Vault(unittest.TestCase):
         self.assert_nothing_made(
             self.do("prepare", TEST_SCRIPT=slow, TEST_INIT_TIMEOUT="3"), "did not finish")
         self.assert_gone(self.at("pid"))
+
+    def test_a_child_that_never_started_is_not_the_app(self):
+        # In a session of its own: without the guard it stops its whole group.
+        done = subprocess.run([self.tool, "stop-nothing"], env=self.env, start_new_session=True,
+                              stdout=subprocess.PIPE)
+        self.assertEqual((done.returncode, done.stdout), (0, b'{"alive":true}'))
 
     def test_what_a_child_started_is_stopped_too(self):
         for leader in ("wait", "exit 0"):
@@ -1046,6 +1128,23 @@ class Vault(unittest.TestCase):
         self.quit()
         self.assert_nothing_made(self.do("prepare"), "deleted from the vault")
         self.assertFalse(os.path.exists(self.inside))
+
+    def test_an_index_in_the_bare_mount_point_is_not_the_index(self):
+        self.make_plain(3)
+        os.mkdir(self.mount)
+        shutil.copy(self.plain, self.inside)
+        self.assertEqual(self.do("database")["path"], self.plain)
+        os.rename(self.plain, self.at("later"))
+        os.remove(self.inside)
+        self.do("prepare")
+        self.quit()
+        shutil.copy(self.at("later"), self.inside)
+        self.assertFalse(os.path.exists(self.do("database")["path"]))
+        answer = self.do("prepare", **self.hdiutil("exit 1"))
+        self.assertFalse(answer["usable"])
+        self.assertEqual(self.do("prepare"), {"failure": "", "usable": True})
+        self.assertEqual(self.do("database")["path"], self.inside)
+        self.assertEqual(self.records(self.inside), 0)
 
     def test_a_file_in_the_bare_mount_point_is_not_a_mounted_vault(self):
         self.do("prepare")

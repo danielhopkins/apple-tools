@@ -48,6 +48,10 @@ final class Vault: ObservableObject {
     nonisolated static var image: URL {
         Paths.supportDirectory.appendingPathComponent("index.sparsebundle")
     }
+    /// The image while it is made. See `create`.
+    nonisolated static var newImage: URL {
+        Paths.supportDirectory.appendingPathComponent("index.new.sparsebundle")
+    }
     /// Where the index lives once the vault holds it.
     nonisolated static var databaseInVault: URL {
         mountPoint.appendingPathComponent("lab-index.db")
@@ -63,10 +67,15 @@ final class Vault: ObservableObject {
     /// ⚠️ Except while a move into the vault is not finished. The plain file is
     /// then the only index, and `index.moving` says so.
     nonisolated static var database: URL {
-        if FileManager.default.fileExists(atPath: databaseInVault.path) { return databaseInVault }
+        let found = FileManager.default.fileExists(atPath: databaseInVault.path)
+        let mounted = mountedNow()
+        if found, mounted { return databaseInVault }
         if plainIsStillTheIndex() { return Paths.plainDatabase }
         let noImage = (try? isAbsent(image)) ?? false
-        return noImage || mountedNow() ? Paths.plainDatabase : databaseInVault
+        if noImage || mounted { return Paths.plainDatabase }
+        // 🛑 A file at this path without the volume is not the index. It is a
+        // plain file in the bare folder, so name one that is not there.
+        return found ? mountPoint.appendingPathComponent("vault-is-not-open.db") : databaseInVault
     }
 
     /// Present from the moment the app starts to make a NEW vault until the
@@ -184,7 +193,7 @@ final class Vault: ObservableObject {
             throw Failure("there is an encrypted image already; it was not replaced")
         }
         let key = try keyForNewImage()
-        let half = Paths.supportDirectory.appendingPathComponent("index.new.sparsebundle")
+        let half = newImage
         try? FileManager.default.removeItem(at: half)
         try hdiutil(["create",
                      "-size", "\(gigabytes)g",
@@ -237,7 +246,8 @@ final class Vault: ObservableObject {
     nonisolated static func unmount() {
         // ⚠️ Best effort. A busy volume refuses, and forcing it while an ingest
         // is writing would corrupt the index.
-        try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil)
+        try? hdiutil(["detach", mountPoint.path, "-quiet"], key: nil,
+                     timeout: Paths.unmountTimeout)
     }
 
     /// Delete the index, the image and the key. Call it when no ingest runs.
@@ -247,8 +257,29 @@ final class Vault: ObservableObject {
     ///
     /// 🛑 A MOUNTED IMAGE IS NOT DELETED. Its files would go while a process
     /// still reads and writes them, and it would stay mounted with no file.
-    nonisolated static func erase(patience: TimeInterval = 10) throws {
+    ///
+    /// 🛑 UNDER `vault.lock`, like the launch: another copy of the app could move
+    /// an index in, or make a new vault, while this one deletes. It waits for
+    /// `wait` seconds and then says what is left.
+    nonisolated static func erase(wait: TimeInterval = 30, patience: TimeInterval = 10,
+                                  log: (String) -> Void = { _ in }) throws {
         destroyKey()
+        var entered = false
+        do {
+            try whileLocked(wait: wait, log: log) {
+                entered = true
+                // The copy that had the lock can have made a new key.
+                destroyKey()
+                try eraseFiles(patience: patience)
+            }
+        } catch where !entered {
+            throw Failure("the key is deleted, but the files of the index are still there: "
+                          + "\(error). Quit every copy of AppleTools, open it, and use "
+                          + "\u{201c}Delete the Index\u{2026}\u{201d} again.")
+        }
+    }
+
+    nonisolated private static func eraseFiles(patience: TimeInterval) throws {
         // ⚠️ The search endpoint was only just told to stop.
         let deadline = Date().addingTimeInterval(patience)
         while mountedNow() {
@@ -262,7 +293,7 @@ final class Vault: ObservableObject {
             Thread.sleep(forTimeInterval: 0.5)
         }
         let plain = Paths.plainDatabase.path
-        for path in [image.path, unfinished.path, moving.path,
+        for path in [image.path, newImage.path, unfinished.path, moving.path,
                      plain, plain + "-wal", plain + "-shm", plain + "-journal"]
         where try !isAbsent(URL(fileURLWithPath: path)) {
             try FileManager.default.removeItem(atPath: path)

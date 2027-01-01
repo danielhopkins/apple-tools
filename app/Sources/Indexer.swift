@@ -85,7 +85,23 @@ final class Indexer: ObservableObject {
     private nonisolated func track(_ task: Process) {
         current = task
         // ⚠️ `halt` can come between the check and this child's start.
-        if halted { Child.stop(task, SIGTERM) }
+        if halted { terminate(task) }
+    }
+
+    /// Ask, and five seconds later do not ask.
+    ///
+    /// ⚠️ SIGKILL DOES NOT DAMAGE THE INDEX. Every writer uses SQLite
+    /// transactions in WAL mode, with `synchronous` as it comes. What a killed
+    /// process wrote stays with the system, and the next open drops the part
+    /// that was not committed. SIGTERM is no gentler: neither `index.py` nor
+    /// `vec` handles it, so it stops them at the same places.
+    private nonisolated func terminate(_ task: Process) {
+        Child.stop(task, SIGTERM)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            self.currentLock.lock(); defer { self.currentLock.unlock() }
+            // Only while it is still the current one. Its pid can be reused.
+            if self._current === task { Child.stop(task, SIGKILL) }
+        }
     }
     private var scheduler: NSBackgroundActivityScheduler?
     private let state = Paths.supportDirectory.appendingPathComponent("app-state.json")
@@ -226,6 +242,7 @@ final class Indexer: ObservableObject {
 
                 let result = Child.run(Paths.python, arguments, timeout: 3600,
                                        onStart: { [weak self] in self?.track($0) })
+                self.current = nil
                 var run = SourceRun(source: source)
                 run.seconds = result.seconds
                 if result.ok {
@@ -256,6 +273,7 @@ final class Indexer: ObservableObject {
                                         "embed"],
                                        timeout: 6 * 3600,
                                        onStart: { [weak self] in self?.track($0) })
+                self.current = nil
                 if !result.ok {
                     failures.append("embed: " + (result.err.split(separator: "\n")
                         .last.map(String.init) ?? "exit \(result.status)"))
@@ -401,7 +419,7 @@ final class Indexer: ObservableObject {
         currentLock.unlock()
         // ⚠️ With what it started. `apple mail` under an ingest holds the pipes,
         // and the cycle waits for those.
-        if let task { Child.stop(task, SIGTERM) }
+        if let task { terminate(task) }
     }
 
     // MARK: - what survives a restart

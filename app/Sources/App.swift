@@ -210,11 +210,18 @@ final class AppModel: ObservableObject {
         indexer.halt {
             DispatchQueue.global(qos: .userInitiated).async {
                 var outcome = "The index is deleted. The next launch makes a new, empty one."
-                do { try Vault.erase() } catch { outcome = "The delete is not complete: \(error)" }
+                do {
+                    try Vault.erase { line in
+                        Task { @MainActor in self.vaultProgress = line }
+                    }
+                } catch { outcome = "The delete is not complete: \(error)" }
                 Task { @MainActor in
                     self.vaultProgress = nil
                     self.vaultFailure = outcome
                     self.vault.read()
+                    // Now, not at the next turn: the Storage pane still shows
+                    // the index that is gone.
+                    self.refreshStats()
                     self.reread()
                 }
             }
